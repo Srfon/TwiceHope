@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12.4"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12.5"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -177,6 +177,8 @@ FRONT_TURN_BOUNDARY_TOLERANCE_MM = 10.0  # 地図上の境界とHough測定の�
 # 原点固定の報告を受け、全距離の移動量による座標更新・追加前進は既定で無効。
 ENABLE_EXPERIMENTAL_BUMP_RECOVERY = False
 DISTANT_GUIDANCE_INTERVAL_SECONDS = 0.2
+FORWARD_STALL_SECONDS = 2.0
+FORWARD_STALL_MIN_PROGRESS_MM = 3.0
 CENTER_RETRY_TOLERANCE_MM = 50.0
 CENTER_RETRY_MAX = 3
 TURN_POWER = 700
@@ -2445,7 +2447,8 @@ def estimate_forward_motion(reference: Scan, current: Scan,
                                        (px >= 0) & (px < SOURCE_SIZE)))
     # 通常は元の±8cm探索へ戻す。0mmへの誤照合で原点に留まらない。
     minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
-    for forward_mm in np.arange(minimum_mm, encoder_mm + 81.0, 5.0):
+    search_mm = np.arange(minimum_mm, encoder_mm + 81.0, 5.0)
+    for forward_mm in search_mm:
         best_score = float("inf")
         best_angle = 0.0
         for angle, px, rotated_y, valid_x in rotated_candidates:
@@ -2463,6 +2466,10 @@ def estimate_forward_motion(reference: Scan, current: Scan,
     if not candidates:
         return None
     best_score, best_distance, best_angle = min(candidates)
+    # 探索端が最良でも、ピークが範囲外に続いている可能性があり、移動量の根拠にしない。
+    if best_distance >= search_mm[-1] or (minimum_mm > 0.0 and best_distance <= minimum_mm):
+        print(f"MAP LiDAR: search boundary, displacement={best_distance:.1f}mm encoder={encoder_mm:.1f}mm")
+        return None
     alternatives = [score for score, distance, angle in candidates
                     if abs(distance - best_distance) >= 40.0]
     # 4cm異なる移動量も同程度に合うなら、縦方向の移動を特定できない。
@@ -7126,6 +7133,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
     last_route: Optional[tuple[tuple[int, int], ...]] = None
     current_target: Optional[tuple[int, int]] = None
     target_mm = RUN_DISTANCE_MM
+    blue_center_mm = RUN_DISTANCE_MM
+    forward_progress_mm = 0.0
+    forward_progress_at = 0.0
     blue_entry_mm = math.inf
     blue_at_entry: Optional[float] = None
     last_held_blue_tile: Optional[tuple[int, int]] = None
@@ -7339,7 +7349,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
 
         def next_step() -> bool:
             """停止位置で再観測して経路を決定。障害物なら別候補へ再探索。"""
-            nonlocal returning, last_route, current_target, target_mm, blue_entry_mm, blue_at_entry, last_held_blue_tile
+            nonlocal returning, last_route, current_target, target_mm
+            nonlocal blue_entry_mm, blue_center_mm, blue_at_entry, last_held_blue_tile
+            nonlocal forward_progress_at, forward_progress_mm
             nonlocal travelled, previous_left, previous_right, segment_start_scan
             nonlocal last_control, last_render, segment_no, command, side_filter
             nonlocal wall_clearance, left_clearance, right_clearance, left_ahead, right_ahead
@@ -7642,7 +7654,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 )
                 red_tracker.begin_segment()
                 blue_at_entry = None
-                blue_entry_mm = max(MAP_MIN_ADVANCE_MM, target_mm - RUN_DISTANCE_MM / 2.0)
+                blue_center_mm = target_mm
+                blue_entry_mm = max(MAP_MIN_ADVANCE_MM, blue_center_mm - RUN_DISTANCE_MM / 2.0)
                 if blue_tracker.origin_is_blue:
                     blue_entry_mm = max(blue_entry_mm, blue_tracker.departure_ignore_mm)
                 if last_held_blue_tile not in ((tile_map.x, tile_map.y), current_target):
@@ -7652,6 +7665,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 side_filter = SideWallFilter()
                 wall_clearance = left_clearance = right_clearance = left_ahead = right_ahead = None
                 last_control = time.monotonic()
+                forward_progress_at, forward_progress_mm = last_control, 0.0
                 last_render = 0.0
                 command = f"NAV {rule} S{segment_no} to {current_target}"
                 black_check_since = time.monotonic()
@@ -7710,6 +7724,11 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             view.set_next_action(message)
             record_navigation("MANUAL_RETRY_REQUIRED", error=message)
             print(f"[STOP] {message}", flush=True)
+            if view.image_output_enabled and not stopping.is_set():
+                try:
+                    render(lidar, view, travelled, command)
+                except (RuntimeError, OSError) as exc:
+                    print(f"[STOP] 停止時のLiDAR表示を更新できません: {exc}", flush=True)
             while not stopping.is_set() and not buttons.exit_requested.is_set():
                 stopping.wait(0.1)
 
@@ -7825,14 +7844,15 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     f"前進 {target_mm / 10.0:.1f}cm ({target_mm:.0f}mm / 赤+{red_tracker.extension_mm:.0f}mm)"
                 )
             at_front_wall = wall_clearance is not None and wall_clearance <= args.stop_command_cm * 10.0
-            at_target = front_approach.distance_stop(
-                travelled, target_mm, wall_clearance, args.stop_command_cm * 10.0)
             # 下向きカメラは車体より前を見る。青を確認した区間を保持して中央まで進む。
             blue_visible_mm = (blue_entry_mm if blue_tracker.origin_is_blue
                                else max(MAP_MIN_ADVANCE_MM, blue_entry_mm - COLOR_VIEW_FORWARD_MM))
             if (blue_at_entry is None and color_camera is not None
                     and current_target != last_held_blue_tile and travelled >= blue_visible_mm):
                 blue_at_entry = color_camera.recent_blue_at(black_check_since)
+            at_target = (travelled >= blue_center_mm if blue_at_entry is not None else
+                         front_approach.distance_stop(
+                             travelled, target_mm, wall_clearance, args.stop_command_cm * 10.0))
             if at_front_wall or at_target:
                 tile_processing_started = time.monotonic()
                 motors.stop(force=True)
@@ -7882,6 +7902,14 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                           color_camera.arrival_colors(
                               observed_since, reached_target=target_entered, segment_started_at=black_check_since)
                           if color_camera is not None else ())
+                if ("blue" in colors and target_entered and lidar_distance is not None
+                        and abs(travelled - blue_center_mm) <= TILE_CENTER_FINE_TOLERANCE_MM
+                        and abs(lidar_distance - blue_center_mm) > TILE_CENTER_FINE_TOLERANCE_MM):
+                    # 青の中央付近では、区間照合で境界側へ戻す前にエンコーダー位置を採用する。
+                    # 停止後の局所LiDAR観測で必要な中心微調整を行う。
+                    record_navigation("BLUE_CENTER_ODOMETRY", lidar_distance_mm=lidar_distance,
+                                      center_mm=blue_center_mm)
+                    lidar_distance = None
                 # この停止点の地図座標を先に確定し、壁は更新後の姿勢で再観測する。
                 tile_map.finish_forward(travelled, {}, lidar_distance, camera_colors=colors)
                 walls = observe_tile_walls(lidar, view, stopping, motors=motors)
@@ -7972,6 +8000,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 centered = (mapped_tile == current_target
                             and abs(tile_map.partial_mm) <= TILE_CENTER_FINE_TOLERANCE_MM)
                 if camera_confirmed and not centered:
+                    command = "STOP: BLUE CENTER UNCONFIRMED"
                     record_navigation("BLUE_CENTER_UNCONFIRMED", arrived_tile=mapped_tile,
                                       estimated_y_mm=tile_map.partial_mm)
                     hold_for_manual_retry("青タイル中央に到達できなかったため停止")
@@ -8046,6 +8075,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             pending_forward_angle = None
                             forward_align_cooldown_until = 0.0
                             last_control = time.monotonic()
+                            forward_progress_at, forward_progress_mm = last_control, 0.0
+                            blue_center_mm = target_mm
                             command = f"CENTER RETRY {center_retry_count}: {remaining:.0f}mm"
                             black_check_since = last_control
                             last_blue_sample = None
@@ -8070,6 +8101,22 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                       f"route={time.monotonic() - center_processing_done:.3f}s "
                       f"version={PROGRAM_VERSION}")
                 continue
+            if travelled - forward_progress_mm >= FORWARD_STALL_MIN_PROGRESS_MM:
+                forward_progress_at, forward_progress_mm = now, travelled
+            elif now - forward_progress_at >= FORWARD_STALL_SECONDS:
+                last_drive = command
+                command = "STOP: NO ENCODER PROGRESS"
+                stalled_seconds = round(now - forward_progress_at, 2)
+                motors.stop(force=True)
+                run_logger.log("FORWARD_STALL", scan=scan, include_center=False, view=view,
+                               segment_no=segment_no, travelled_mm=travelled, current_target=current_target,
+                               target_mm=blue_center_mm if blue_at_entry is not None else target_mm,
+                               front_clear_mm=wall_clearance, requested_drive=last_drive,
+                               encoder_pair=[current_left, current_right], stalled_seconds=stalled_seconds)
+                record_navigation("FORWARD_STALL", prior_command=last_drive, front_clear_mm=wall_clearance,
+                                  encoder_pair=[current_left, current_right], stalled_seconds=stalled_seconds)
+                hold_for_manual_retry(f"前進指令中にエンコーダーが {stalled_seconds:.1f} 秒進まなかったため停止")
+                break
             if now - last_guidance >= DISTANT_GUIDANCE_INTERVAL_SECONDS:
                 wall_fit = measure_sidewall_parallel_unlimited(scan)
                 wall_angle, _ = forward_wall_angle(scan, wall_fit)
@@ -8099,6 +8146,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         command = "STOP: FORWARD ALIGN UNCONFIRMED"
                         view.set_next_action("姿勢補正を確認できないため停止")
                         run_logger.log("FORWARD_ALIGN_ERROR", scan=lidar.snapshot(), include_all_tiles=True, view=view)
+                        record_navigation("FORWARD_ALIGN_ERROR", trigger_angle_deg=wall_angle)
                         navigation_retryable = False
                         wait_for_route()
                         break
@@ -8109,6 +8157,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     last_guidance = last_render = 0.0
                     forward_align_cooldown_until = time.monotonic() + 1.2
                     last_control = time.monotonic()
+                    forward_progress_at, forward_progress_mm = last_control, travelled
                     command = f"FORWARD ALIGN: RESUME S{segment_no}"
                     remaining_mm = max(0.0, target_mm - travelled)
                     view.set_next_action(

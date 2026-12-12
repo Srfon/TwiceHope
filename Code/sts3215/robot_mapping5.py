@@ -9,6 +9,7 @@ from collections import deque
 import json
 import math
 import os
+import shutil
 import errno
 import fcntl
 import socket
@@ -19,6 +20,7 @@ import select
 import threading
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Optional
 
 import cv2
@@ -31,7 +33,9 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from sts3215 import STS3215
 
 # Import the currently deployed PNG mirror module from project root.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name == "sts3215" else SCRIPT_DIR
+DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 from Display_Process.Log.Logger5 import save_display_mirror, LCD_MIRROR_PATH
@@ -79,8 +83,13 @@ TARGET_CLEARANCE_MM = 100.0       # 正面壁との停止対象距離
 STOP_COMMAND_CLEARANCE_MM = 100.0 # 処理後の正面Hough直線が10 cm以下で停止
 SLOWDOWN_CLEARANCE_MM = 200.0
 RUN_DISTANCE_MM = 320.0
-MAP_MIN_ADVANCE_MM = 50.0  # 前進距離5cm以上で停止したときだけ現在タイルを全置換
-TILE_WALL_MARGIN_MM = 30.0  # 現タイル境界の壁判定余裕。次タイル奥の壁と区別する
+MAP_MIN_ADVANCE_MM = 50.0  # 前進距離5cm以上で停止した場合は地図を非破壊マージ
+TILE_WALL_MARGIN_MM = 30.0  # 車体端から境界までの判定余裕
+MAP_WALL_DEPTH_TOLERANCE_MM = 55.0
+MAP_WALL_MAX_POINT_GAP_MM = 38.0
+MAP_OPEN_CENTER_HALF_WIDTH_MM = 60.0
+MAP_NEAR_DIAGONAL_REFLECTION_MM = 235.0
+MAP_NEAR_DIAGONAL_REFLECTION_INTENSITY = 35.0
 FRONT_HALF_WIDTH_MM = 90.0
 FRONT_MAX_WALL_ANGLE_DEG = 60.0
 FRONT_NEAR_MAX_WALL_ANGLE_DEG = 85.0  # 旋回距離内では大きく斜めの前壁も対象
@@ -96,11 +105,50 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 baseline / FPV tile colors at 10Hz"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v9"
+ENABLE_BROWSER_DISPLAY = True   # TrueでWebブラウザ表示（http://<PiのIP>:8000/）を有効化
+FORWARD_POWER_SCALE = 1  # 前の基準速度（等倍: BASE_POWER=1200）へ戻す
 DEFAULT_COLOR_CAMERA = "/dev/video2"  # Piで確認したHD USB Cameraの映像入力
 COLOR_VIEW_FORWARD_MM = 100.0  # LiDAR原点から見たカメラ視野の代表点
 COLOR_CAPTURE_INTERVAL_SECONDS = 0.1
+BLACK_COVERAGE_THRESHOLD = 0.90
+BLACK_NEUTRAL_COVERAGE_THRESHOLD = 0.84
+BLACK_MAX_VALUE = 75
+BLACK_MAX_CHANNEL_SPREAD = 10
+BLACK_MIN_MEDIAN_VALUE = 6
+BLACK_BLUE_VETO_RATIO = 0.30
+BLACK_CONFIRM_FRAMES = 3
+BLACK_CONFIRM_SECONDS = 0.18
+BLACK_SAMPLE_MAX_GAP_SECONDS = 0.30
+BLACK_AFTER_BLUE_MIN_ADVANCE_MM = 75.0
+BLACK_AFTER_BLUE_MIN_SECONDS = 0.30
+BLACK_RETREAT_POWER = 350
+BLACK_RETREAT_REAR_CLEARANCE_MM = 45.0
+BLUE_COVERAGE_THRESHOLD = 0.82        # 画角内の青色被覆率閾値（82%以上）
+BLUE_CANDIDATE_DISTANCE_MM = 50.0     # 青被覆率82%以上が連続50mm（5cm）以上で青タイル候補
+BLUE_DEPARTURE_IGNORE_MM = 140.0      # 青タイル確定地点から次タイルへ出発する際、前タイルの青を無視する初期距離（mm）
+BLUE_LEAVE_CLEAR_DISTANCE_MM = 50.0   # 候補成立後に青82%未満が連続50mm続いた場合、青タイルを通過したとみなして候補を解除
+BLUE_STOP_DURATION_SECONDS = 5.0      # 青タイル中央確定時の停止時間（5秒）
+BLUE_BLINK_INTERVAL_SECONDS = 0.5     # blue_on.png / blue_off.png の交互切替周期（0.5秒×10区間）
+BLUE_CENTER_TOLERANCE_MM = 90.0       # タイル中央到達判定の許容誤差（mm）
+BLUE_SENSOR_MAX_AGE_SECONDS = 1.0     # カメラ青判定の鮮度上限（秒）
+# 赤色の連続20mm検出で、その前進区間の目標距離に20mmを一度だけ加算する。
+# 既存の壁による停止判定と緊急停止は変更しない。
+RED_COVERAGE_THRESHOLD = 0.25           # カメラROI内の赤色被覆率（閾値は実機に応じて調整）
+RED_CANDIDATE_DISTANCE_MM = 20.0        # 赤が見えたまま連続走行する必要距離
+RED_FORWARD_EXTENSION_MM = 20.0        # 成立した区間の目標前進距離に加算
+RED_SENSOR_MAX_AGE_SECONDS = 0.25       # 古い映像を赤の連続観測として扱わない
+RED_HSV_BANDS = ((0, 10), (170, 179))
+RED_MIN_SATURATION = 85
+RED_MIN_VALUE = 60
+BLUE_HSV_BANDS = ((90, 135),)         # OpenCV HSV での青色相範囲（H:0..179）
+BLUE_MIN_SATURATION = 70
+BLUE_MIN_VALUE = 50
+SILVER_COVERAGE_THRESHOLD = 0.25      # 銀タイル判定とする高輝度・低彩度金属反射領域の被覆率閾値
+SILVER_MIN_BRIGHTNESS = 190           # 銀タイルの高輝度反射ピクセル明度下限 (V:0..255)
+SILVER_MAX_SATURATION = 42            # 銀タイルの無彩色反射ピクセル彩度上限 (S:0..255)
 FRONT_APPROACH_EXTRA_MM = 50.0  # 停止目標は固定。タイル末の近い前壁へ最大5cm接近。
+FRONT_TURN_BOUNDARY_TOLERANCE_MM = 10.0  # 地図上の境界とHough測定の小さなずれを許容
 # 原点固定の報告を受け、全距離の移動量による座標更新・追加前進は既定で無効。
 ENABLE_EXPERIMENTAL_BUMP_RECOVERY = False
 DISTANT_GUIDANCE_INTERVAL_SECONDS = 0.2
@@ -134,6 +182,9 @@ MAX_STEERING = 250
 # タイル移動終了後、通常の画像切り出し(前後500mm)や2500mm上限とは
 # 独立した「MS200生点群の全有効距離」を使った側壁平行補正。
 TILE_PARALLEL_TOLERANCE_DEG = 12.0  # 小角度の再旋回による過補正を避ける
+FORWARD_ALIGN_TRIGGER_DEG = 10.0
+FORWARD_ALIGN_RESUME_DEG = 5.0
+FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG = 4.0
 TURN_PARALLEL_TOLERANCE_DEG = 20.0  # 通常旋回後は±20度以内を許容する
 INITIAL_HEADING_TOLERANCE_DEG = 20.0
 TILE_PARALLEL_MAX_CORRECTION_DEG = 12.0
@@ -149,6 +200,9 @@ TURN_ALIGN_MEASUREMENT_SPREAD_DEG = 3.0
 TURN_ALIGN_MAX_TRUSTED_ERROR_DEG = 22.0
 TURN_ALIGN_MAX_STEP_DEG = 12.0
 TURN_ALIGN_MAX_PASSES = 3
+UTURN_HOUGH_SEARCH_DEG = 54
+UTURN_MAX_TRUSTED_ERROR_DEG = 50.0
+UTURN_ALIGN_MAX_PASSES = 5
 # 長距離点群から対向2壁を認識できる場合だけ中心位置を推定。
 CENTERING_TOLERANCE_MM = 18.0
 CENTERING_MAX_ADJUST_MM = 70.0
@@ -198,6 +252,11 @@ def mix_motor_power(base_power: int, correction: int) -> tuple[int, int]:
 class Scan:
     points: np.ndarray
     timestamp: float
+
+    @cached_property
+    def pipeline(self):
+        """同じスナップショットの描画・判定で前処理とHough結果を共有する。"""
+        return process_pipeline(self.points[:, :2].astype(np.float32, copy=False))
 
 
 class SideWallFilter:
@@ -338,6 +397,8 @@ class Motors:
         self._io_lock = threading.RLock()
         self._closed = False
         self._opened = False
+        self.motion_serial = 0
+        self.stopped_since: Optional[float] = None
 
     def start(self) -> None:
         with self._io_lock:
@@ -373,6 +434,11 @@ class Motors:
         for motor_id in RIGHT_IDS:
             self.servo.write_u16(motor_id, self.servo.ADDR_GOAL_SPEED,
                                  self._raw_speed(motor_id, right))
+        if left != 0 or right != 0:
+            self.motion_serial += 1
+            self.stopped_since = None
+        elif self.stopped_since is None:
+            self.stopped_since = time.monotonic()
         self._last_command = command
 
     def drive(self, left: int, right: int, force: bool = False) -> None:
@@ -384,6 +450,11 @@ class Motors:
                 return
             if self._emergency.is_set() and (left != 0 or right != 0):
                 return
+            # 前進・後退・壁沿い操舵は両輪が同方向。左右出力を同じ倍率で増やす。
+            # その場旋回・角度補正は逆方向の両輪指令なので元の出力を使う。
+            if left * right > 0:
+                left *= FORWARD_POWER_SCALE
+                right *= FORWARD_POWER_SCALE
             self._send_locked(left, right, force=force)
 
     def stop(self, force: bool = False) -> None:
@@ -433,6 +504,23 @@ class PipelineResult:
     cleaned: np.ndarray
     lines: list[tuple[int, int, int, int]]
 
+    @cached_property
+    def recovered_side_lines(self) -> list[tuple[int, int, int, int]]:
+        """収縮で途切れた側壁を、クロージングと実測画素から復元する。"""
+        recovered = []
+        support = cv2.dilate(self.filtered_binary, np.ones((3, 3), np.uint8))
+        for x1, y1, x2, y2 in hough_lines(self.closed):
+            dx, dy = x2 - x1, y2 - y1
+            if abs(dy) < HOUGH_MIN_LINE_LENGTH or abs(dx) > abs(dy) * math.tan(math.radians(40)):
+                continue
+            xs = np.rint(np.linspace(x1, x2, 16)).astype(int)
+            ys = np.rint(np.linspace(y1, y2, 16)).astype(int)
+            # 端の2点や大きな隙間だけで直線を作らない。
+            hits = (support[ys, xs] > 0).reshape(4, 4).sum(axis=1)
+            if np.all(hits >= 2) and hits.sum() >= 12:
+                recovered.append((x1, y1, x2, y2))
+        return recovered
+
 
 @dataclass(frozen=True)
 class HoughScan:
@@ -442,10 +530,16 @@ class HoughScan:
     timestamp: float
 
 
+def pipeline_for_scan(scan) -> PipelineResult:
+    if isinstance(scan, Scan):
+        return scan.pipeline
+    return process_pipeline(scan.points[:, :2].astype(np.float32, copy=False))
+
+
 def capture_hough_scan(scan) -> HoughScan:
     if isinstance(scan, HoughScan):
         return scan
-    result = process_pipeline(scan.points[:, :2].astype(np.float32, copy=False))
+    result = pipeline_for_scan(scan)
     return HoughScan(np.asarray(result.lines, dtype=np.float32).reshape(-1, 4), scan.timestamp)
 
 
@@ -830,7 +924,7 @@ class FrontWallApproach:
 
 
 def side_wall_clearances_mm(
-    lines: list[tuple[int, int, int, int]],
+    lines: list[tuple[int, int, int, int]], *, for_mapping: bool = False,
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
     """左右壁の現在位置と15 cm前方での予測隙間を返す。"""
     mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
@@ -861,6 +955,11 @@ def side_wall_clearances_mm(
         # ロボット位置から前後25 cm以内に存在する線だけを採用する。
         top, bottom = sorted((y1, y2))
         if robot_y < top - lookahead_px or robot_y > bottom + lookahead_px:
+            continue
+        # 地図の側面には、車体真横に実測部分がある線だけを使う。
+        # 前後のタイルの側壁を延長して、出入口を塞ぐ線として扱わない。
+        side_span_px = 20.0 / mm_per_pixel
+        if for_mapping and (top > robot_y - side_span_px or bottom < robot_y + side_span_px):
             continue
 
         # 線をロボット中心Yまで延長し、ロボット側面から壁までを求める。
@@ -926,11 +1025,11 @@ def wall_following_errors(
     return distance_error, angle_error, mode
 
 
-def running_wall_guidance(scan: Scan, left, right, left_ahead, right_ahead):
+def running_wall_guidance(scan: Scan, left, right, left_ahead, right_ahead, *, wall_fit=None):
     """近壁は従来どおり。近壁なしでは最も近い片壁の角度だけを使う。"""
     if any(d is not None and d <= RUN_DISTANCE_MM for d in (left, right)):
         return wall_following_errors(left, right, left_ahead, right_ahead)
-    _, detail = measure_sidewall_parallel_unlimited(scan)
+    _, detail = wall_fit if wall_fit is not None else measure_sidewall_parallel_unlimited(scan)
     sides = detail.get("sides", {})
     candidates = []
     for name in ("left", "right"):
@@ -955,6 +1054,7 @@ def process_and_render(
     scan: Scan,
     travelled_mm: float,
     command: str,
+    render_images: bool = True,
 ) -> tuple[
     bytes,
     Optional[float],
@@ -965,8 +1065,7 @@ def process_and_render(
     Optional[float],
 ]:
     """共通パイプラインを一度だけ処理し、判断と6画面表示へ共有する。"""
-    raw_points = scan.points[:, :2].astype(np.float32, copy=False)
-    result = process_pipeline(raw_points)
+    result = pipeline_for_scan(scan)
     error = parallel_error_deg(result.lines)
     wall_clearance = front_wall_clearance_mm(result.lines)
     (
@@ -975,6 +1074,9 @@ def process_and_render(
         left_ahead,
         right_ahead,
     ) = side_wall_clearances_mm(result.lines)
+    if not render_images:
+        return (b"", error, wall_clearance, left_clearance, right_clearance,
+                left_ahead, right_ahead)
     wall_text = "---" if wall_clearance is None else f"{wall_clearance / 10:.1f} cm"
     error_text = "---" if error is None else f"{error:+.1f} deg"
     left_text = "---" if left_clearance is None else f"{left_clearance / 10:.1f}"
@@ -1018,10 +1120,82 @@ def process_and_render(
 
 
 class ObservedWalls(dict):
-    """新規辺に使う実測値と、旧地図の訂正を許可する2回一致辺を分離する。"""
-    def __init__(self, values: dict, confirmed_edges=()):
+    """LiDARの4辺と、独立した停止観測で確認した相対方向。"""
+    def __init__(self, values: dict, confirmed_edges=(), clear_edges=()):
         super().__init__(values)
         self.confirmed_edges = frozenset(confirmed_edges)
+        self.clear_edges = frozenset(clear_edges)
+
+
+class WallObservationLog:
+    """停止時の点群と判定をRAMに保持し、WebへのJSONL配信に使う。"""
+
+    def __init__(self, angle_offset_deg: float, max_records: int = 2048):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.filename = f"wall_lidar_{stamp}-{time.time_ns()}.jsonl"
+        self.angle_offset_deg = angle_offset_deg
+        self.sequence = 0
+        self.last_observation_seq: Optional[int] = None
+        self._lines: deque[bytes] = deque(maxlen=max_records)
+        self._lock = threading.Lock()
+
+    def snapshot(self) -> tuple[tuple[bytes, ...], int]:
+        with self._lock:
+            return tuple(self._lines), self.sequence - len(self._lines)
+
+    @staticmethod
+    def _decisions(walls: dict) -> dict:
+        return {
+            "relative_walls": dict(walls),
+            "confirmed_edges": sorted(getattr(walls, "confirmed_edges", ())),
+            "clear_edges": sorted(getattr(walls, "clear_edges", ())),
+        }
+
+    def record(self, event: str, maze: TileMap,
+               scans: dict[str, tuple[Scan, dict]], result: dict, **details) -> None:
+        with maze.lock:
+            pose = {
+                "x": maze.x, "y": maze.y, "position_mm": list(maze.position_mm),
+                "heading": maze.DIRECTIONS[maze.heading],
+                "logical_angle_deg": maze.heading * 90,
+                "estimated_body_angle_deg": maze.heading_angle_deg,
+                "heading_status": maze.heading_status,
+            }
+            map_edges = {d: maze._existing_edge(maze.x, maze.y, d) for d in maze.DIRECTIONS}
+            revision = maze.revision
+        sequence = self.sequence + 1
+        payload = {
+            "schema_version": 1,
+            "seq": sequence, "event": event, "epoch_seconds": time.time(),
+            "program_version": PROGRAM_VERSION,
+            "pose": pose, "map_revision": revision, "map_edges": map_edges,
+            "tile_size_mm": RUN_DISTANCE_MM,
+            "lidar_angle_offset_deg": self.angle_offset_deg,
+            "point_columns": ["angle_deg", "distance_mm", "intensity"],
+            "relative_directions": ["front", "right", "rear", "left"],
+            "scans": {
+                role: {
+                    "timestamp_monotonic": scan.timestamp,
+                    "points": np.where(np.isfinite(scan.points), scan.points, None).tolist(),
+                    **self._decisions(walls),
+                }
+                for role, (scan, walls) in scans.items()
+            },
+            "result": self._decisions(result),
+            **details,
+        }
+        try:
+            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            print(f"[WALL LIDAR LOG] JSON化失敗: {exc}", flush=True)
+            if event == "STOPPED_WALL_OBSERVATION":
+                self.last_observation_seq = None
+            return
+        with self._lock:
+            self._lines.append(line.encode("utf-8") + b"\n")
+            self.sequence = sequence
+            if event == "STOPPED_WALL_OBSERVATION":
+                self.last_observation_seq = sequence
 
 
 class TileMap:
@@ -1034,12 +1208,17 @@ class TileMap:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self.revision = 0
         self.tiles: dict[tuple[int, int], dict] = {}
         self.pending_camera_colors: dict[tuple[int, int], list[str]] = {}
+        self.blue_tiles: set[tuple[int, int]] = set()
+        self.silver_tiles: set[tuple[int, int]] = set()
+        self.checkpoints: dict[tuple[int, int], int] = {}
+        self.checkpoint_zones: dict[tuple[int, int], bool] = {}
+        self.black_tiles: set[tuple[int, int]] = set()
+        self.in_danger_zone = False
         self.visited: set[tuple[int, int]] = set()
-        # 走行によって実際に通過した隣接タイルの接続を保持する。
-        # LiDARの壁スナップショットとは別の「走行実績」なので、
-        # 既存タイルの観測値を全上書きしても帰り道の接続が失われない。
+        # 走行で通過した隣接タイルの接続を保持する。壁が再確認された接続は除く。
         self.confirmed_passages: set[frozenset[tuple[int, int]]] = set()
         self.x = self.y = self.heading = 0
         self.heading_angle_deg = 0.0
@@ -1053,7 +1232,7 @@ class TileMap:
         self._segment_origin: Optional[tuple[float, float]] = None
         self._segment_entered_tiles: set[tuple[int, int]] = set()
         # GPIO27非常停止中〜Button1再開までは既存マップを完全に凍結。
-        # 再初期化を理由にタイル・方位・保存JSONを更新しない。
+        # チェックポイントへの位置復元だけは、停止中も明示的に保存できる。
         self._suspended = False
 
     def suspend_updates(self) -> None:
@@ -1068,9 +1247,48 @@ class TileMap:
         with self.lock:
             self._suspended = False
 
+    def restore_checkpoint(self) -> bool:
+        """最後に確認した銀タイルに戻し、再開時に向ける方位を表示する。"""
+        with self.lock:
+            if not self.checkpoints:
+                return False
+            checkpoint = next(reversed(self.checkpoints))
+            self.x, self.y = checkpoint
+            self.in_danger_zone = self.checkpoint_zones.get(checkpoint, False)
+            self.position_mm = [self.x * RUN_DISTANCE_MM, self.y * RUN_DISTANCE_MM]
+            self.partial_mm = 0.0
+            self._segment_origin = None
+            self._segment_entered_tiles.clear()
+            self.heading = self.checkpoints[checkpoint]
+            plan = shortest_unvisited_plan(self)
+            route = plan.path if plan is not None else shortest_return_path(self)
+            reason = "UNVISITED" if plan is not None else "GOAL"
+            if route is not None and len(route) >= 2:
+                self.heading = heading_toward(checkpoint, route[1])
+            else:
+                reason = "NO_ROUTE"
+            self.heading_angle_deg = self.heading * 90.0
+            self.last_motion_source = "CHECKPOINT_RETRY"
+            self.heading_status = "CHECKPOINT_RETRY"
+            self.heading_confirmation = {"source": "CHECKPOINT_ROUTE", "direction": self.DIRECTIONS[self.heading],
+                                         "reason": reason}
+            self.save(checkpoint_restore=True)
+            print(f"[CHECKPOINT] リトライ位置={checkpoint} 方位={self.DIRECTIONS[self.heading]} ({reason})")
+            return True
+
+    def checkpoint_heading_matches(self, relative_walls: ObservedWalls) -> bool:
+        """車体を地図の矢印に合わせた状態で、確認済みの壁に矛盾がないか確認。"""
+        with self.lock:
+            for relative in relative_walls.confirmed_edges:
+                direction = self.DIRECTIONS[(self.heading + relative) % 4]
+                expected = self._existing_edge(self.x, self.y, direction)
+                if expected is not None and expected != relative_walls[relative]:
+                    return False
+            return True
+
     @classmethod
     def _blank_tile(cls, x: int, y: int) -> dict:
-        """新しい観測用タイル。古い属性や壁のknownを絶対に引き継がない。"""
+        """新規タイル用の初期値。既存タイルの再観測には使わない。"""
         return {
             "x": x, "y": y, "A": 0, "B": 0, "C": 0, "D": 0,
             "E": 0, "W": 0, "S": 0, "N": 0,
@@ -1079,7 +1297,16 @@ class TileMap:
         }
 
     def _tile(self, x: int, y: int) -> dict:
-        tile = self.tiles.setdefault((x, y), self._blank_tile(x, y))
+        tile = self.tiles.get((x, y))
+        if tile is None:
+            tile = self._blank_tile(x, y)
+            for direction, (dx, dy) in self.DELTAS.items():
+                neighbor = self.tiles.get((x + dx, y + dy))
+                opposite = self.OPPOSITE[direction]
+                if neighbor is not None and neighbor["known"].get(opposite, False):
+                    tile[direction] = neighbor[opposite]
+                    tile["known"][direction] = True
+            self.tiles[(x, y)] = tile
         pending = self.pending_camera_colors.pop((x, y), None)
         if pending is not None:
             tile.setdefault("camera_colors", pending)
@@ -1096,70 +1323,202 @@ class TileMap:
             neighbor[opposite] = value
             neighbor["known"][opposite] = True
 
+    def _existing_edge(self, x: int, y: int, direction: str) -> Optional[int]:
+        """現在のタイル・隣接タイル・実走行記録から既知の辺を参照する。"""
+        tile = self.tiles.get((x, y))
+        if tile is not None and tile["known"].get(direction, False):
+            return int(tile[direction])
+        dx, dy = self.DELTAS[direction]
+        other = (x + dx, y + dy)
+        neighbor = self.tiles.get(other)
+        opposite = self.OPPOSITE[direction]
+        if neighbor is not None and neighbor["known"].get(opposite, False):
+            return int(neighbor[opposite])
+        if frozenset(((x, y), other)) in self.confirmed_passages:
+            return 0
+        return None
+
     def _replace_tile(self, x: int, y: int, absolute_walls: dict[str, Optional[int]],
                       attributes: Optional[dict] = None) -> None:
-        """属性を新規作成し、壁は有効観測だけ更新。未検出で既知の辺を消さない。"""
-        previous = self.tiles.get((x, y))
-        tile = self._blank_tile(x, y)
-        if previous is not None and "camera_colors" in previous:
-            tile["camera_colors"] = list(previous["camera_colors"])
-        elif (x, y) in self.pending_camera_colors:
-            tile["camera_colors"] = self.pending_camera_colors.pop((x, y))
+        """従来名を維持した非破壊マージ。新規辺のみ記録し、既知辺・属性を消さない。"""
+        tile = self._tile(x, y)
         if attributes is not None:
             for key in ("A", "B", "C", "D"):
                 if key in attributes:
                     tile[key] = int(attributes[key])
+        if (x, y) in self.silver_tiles and (x, y) not in self.blue_tiles:
+            tile["A"] = 2
+            tile["silver_tile"] = True
+        if (x, y) in self.blue_tiles:
+            tile["A"] = 3
+            tile["blue_tile"] = True
         for direction in self.DIRECTIONS:
-            value = absolute_walls.get(direction)
-            dx, dy = self.DELTAS[direction]
-            neighbor = (x + dx, y + dy)
-            # 「線が見えない」は過去の壁なし/壁ありを否定する観測ではない。
-            if value is None and previous is not None and previous["known"].get(direction, False):
-                value = previous[direction]
-            opposite = self.OPPOSITE[direction]
-            adjacent = self.tiles.get(neighbor)
-            if value is None and adjacent is not None and adjacent["known"].get(opposite, False):
-                value = adjacent[opposite]
-            if value is None and frozenset(((x, y), neighbor)) in self.confirmed_passages:
-                value = 0
-            if value is not None:
-                tile[direction] = int(value)
-                tile["known"][direction] = True
-        # タイルを停止観測した時だけ到達済みにする。
-        tile["visited"] = (x, y) in self.visited or (x, y) == (self.x, self.y)
-        self.tiles[(x, y)] = tile
-        for direction in self.DIRECTIONS:
-            dx, dy = self.DELTAS[direction]
-            neighbor = self.tiles.get((x + dx, y + dy))
-            if neighbor is not None:
-                opposite = self.OPPOSITE[direction]
-                # 共有辺の有効観測を同じ値に揃える。
-                neighbor[opposite] = tile[direction]
-                neighbor["known"][opposite] = tile["known"][direction]
+            existing = self._existing_edge(x, y, direction)
+            observed = absolute_walls.get(direction)
+            if existing is not None:
+                # LiDARが瞬間的に異なる値を返しても以前のマップを変えない。
+                # 反対側だけ既知だった場合は既存の値を現在のタイルにも引き継ぐ。
+                if not tile["known"].get(direction, False):
+                    self._wall(x, y, direction, existing)
+                elif observed in (0, 1) and int(observed) != existing:
+                    print(f"[MAP PRESERVE] ({x},{y}) {direction}: "
+                          f"map={existing} lidar={observed} (通常観測では上書き禁止)")
+                continue
+            if observed in (0, 1):
+                self._wall(x, y, direction, int(observed))
+                print(f"[MAP NEW WALL] ({x},{y}) {direction}={int(observed)}")
+        tile["visited"] = bool((x, y) in self.visited or (x, y) == (self.x, self.y))
 
     def refresh_wall_observation(self, relative_walls: dict) -> None:
-        """停止再観測で壁だけ更新。座標・到達済み・属性・移動量は変えない。"""
+        """停止再観測で未知辺と、独立観測で確認した壁を記録する。"""
         with self.lock:
             if self._suspended or (self.x, self.y) not in self.visited:
                 return
+            self.sync_live_lidar_walls(relative_walls)
+
+    def mark_blue_tile(self, x: int, y: int, event_id: Optional[str] = None) -> None:
+        """青タイル確定時にタイル属性A=3（青）とblue_tileフラグを保存する。"""
+        with self.lock:
+            if self._suspended or (x, y) in self.black_tiles:
+                return
+            self.blue_tiles.add((x, y))
+            self.silver_tiles.discard((x, y))
+            self.checkpoints.pop((x, y), None)
+            self.checkpoint_zones.pop((x, y), None)
+            tile = self._tile(x, y)
+            tile["A"] = 3
+            tile["blue_tile"] = True
+            tile.pop("silver_tile", None)
+            if event_id is not None:
+                tile["blue_event_id"] = event_id
+            tile["camera_colors"] = ["blue"]
+            self.save()
+
+    def mark_silver_tile(self, x: int, y: int) -> None:
+        """銀と確認した到達済みタイルをチェックポイントとして保存。"""
+        with self.lock:
+            if not self._suspended and self._record_silver_checkpoint((x, y)):
+                self.save()
+
+    def _record_silver_checkpoint(self, coords: tuple[int, int]) -> bool:
+        if coords not in self.visited or coords in self.blue_tiles or coords in self.black_tiles:
+            return False
+        tile = self._tile(*coords)
+        if tile.get("A") == 3 or tile.get("blue_tile"):
+            return False
+        self.silver_tiles.add(coords)
+        tile["A"] = 2
+        tile["silver_tile"] = True
+        tile["camera_colors"] = ["silver"]
+        # 再訪も最後のチェックポイントとする。辞書の挿入順を更新する。
+        self.checkpoints.pop(coords, None)
+        self.checkpoints[coords] = self.heading
+        self.checkpoint_zones[coords] = self.in_danger_zone
+        log_tile_event("CHECKPOINT", f"銀タイルを記録: {coords}")
+        return True
+
+    def record_black_tile(self, coords: tuple[int, int]) -> None:
+        """中断した前進は位置に反映せず、検出先のタイルだけを進入禁止にする。"""
+        with self.lock:
+            if self._suspended or coords == (self.x, self.y):
+                return
+            self._segment_origin = None
+            self._segment_entered_tiles.clear()
+            self.black_tiles.add(coords)
+            self.visited.discard(coords)
+            self.blue_tiles.discard(coords)
+            self.silver_tiles.discard(coords)
+            self.checkpoints.pop(coords, None)
+            self.checkpoint_zones.pop(coords, None)
+            self.confirmed_passages = {edge for edge in self.confirmed_passages if coords not in edge}
+            tile = self._tile(*coords)
+            for field in ("silver_tile", "blue_tile", "blue_event_id"):
+                tile.pop(field, None)
+            tile.update(A=0, visited=False, camera_colors=["black"], black_tile=True)
+            self.save()
+            log_tile_event("BLACK", f"進入禁止タイルを記録: {coords}")
+
+    def _record_arrival_color(self, coords: tuple[int, int], colors: tuple[str, ...],
+                              entered: bool) -> None:
+        tile = self._tile(*coords)
+        previous = tile.get("camera_colors", ())
+        if "red" in colors or (not colors and "red" in previous):
+            if entered or "red" not in previous:
+                self.in_danger_zone = not self.in_danger_zone
+                log_tile_event("DANGER ZONE", f"{coords} {'ENTER' if self.in_danger_zone else 'EXIT'}")
+            self.silver_tiles.discard(coords)
+            self.blue_tiles.discard(coords)
+            self.checkpoints.pop(coords, None)
+            self.checkpoint_zones.pop(coords, None)
+            for field in ("silver_tile", "blue_tile", "blue_event_id"):
+                tile.pop(field, None)
+            tile.update(A=0, camera_colors=["red"])
+        elif "silver" in colors:
+            self._record_silver_checkpoint(coords)
+        elif self.in_danger_zone and not previous and tile["A"] == 0:
+            tile["camera_colors"] = ["danger"]
+
+    def set_wall_from_lidar(self, x: int, y: int, direction: str, value: int) -> bool:
+        """通常のLiDAR観測では未確認辺だけを設定する。既知辺は変更禁止。"""
+        if direction not in self.DIRECTIONS or value not in (0, 1):
+            return False
+        with self.lock:
+            if self._suspended or self._existing_edge(x, y, direction) is not None:
+                return False
+            self._wall(x, y, direction, int(value))
+            self.save()
+            print(f"[MAP NEW WALL] ({x},{y}) {direction}={int(value)}")
+            return True
+
+    def sync_live_lidar_walls(self, relative_walls: dict, *, persist: bool = True) -> bool:
+        """新しい辺を記録し、観測が十分な場合だけ既存の辺を訂正する。"""
+        with self.lock:
+            if self._suspended:
+                return False
             changed = False
-            tile = self._tile(self.x, self.y)
             for relative, value in relative_walls.items():
-                if relative not in (0, 1, 2, 3) or value not in (0, 1):
+                if not self._can_record_wall(relative_walls, relative, value):
                     continue
                 direction = self.DIRECTIONS[(self.heading + relative) % 4]
-                confirmations = getattr(relative_walls, "confirmed_edges", None)
-                if (tile["known"].get(direction, False) and tile[direction] != value
-                        and confirmations is not None and relative not in confirmations):
+                previous = self._existing_edge(self.x, self.y, direction)
+                if previous == value:
                     continue
-                if not tile["known"].get(direction, False) or tile[direction] != value:
-                    if tile["known"].get(direction, False):
-                        print(f"[MAP REOBSERVE] ({self.x},{self.y}) {direction}: "
-                              f"{tile[direction]} -> {value}（2回一致の観測を採用）")
-                    self._wall(self.x, self.y, direction, int(value))
-                    changed = True
-            if changed:
+                if previous == 0 and relative not in getattr(relative_walls, "confirmed_edges", ()):
+                    continue
+                if previous == 1 and relative not in getattr(relative_walls, "clear_edges", ()):
+                    continue
+                self._wall(self.x, self.y, direction, int(value))
+                if value == 1:
+                    self._remove_passage(direction)
+                print(f"[MAP EDGE] ({self.x},{self.y}) {direction}: {previous} -> {value}")
+                changed = True
+            if changed and persist:
                 self.save()
+            return changed
+
+    @staticmethod
+    def _can_record_wall(observed: dict, relative: int, value: Optional[int]) -> bool:
+        if relative not in (0, 1, 2, 3) or value not in (0, 1):
+            return False
+        if isinstance(observed, ObservedWalls):
+            return relative in observed.confirmed_edges
+        return relative not in (1, 3) or value == 0
+
+    def _remove_passage(self, direction: str) -> None:
+        dx, dy = self.DELTAS[direction]
+        self.confirmed_passages.discard(frozenset(
+            ((self.x, self.y), (self.x + dx, self.y + dy))))
+
+    def reconcile_verified_walls(self, observed: ObservedWalls, latest: dict) -> bool:
+        """新しいスキャンが矛盾しない辺だけ、停止観測の結果を保存する。"""
+        with self.lock:
+            if (self.x, self.y) not in self.visited:
+                return False
+            agreed = {d for d in observed.confirmed_edges
+                      if latest.get(d) == observed[d] or (observed[d] == 1 and latest.get(d) is None)}
+            clear = agreed & observed.clear_edges & getattr(latest, "clear_edges", frozenset())
+            return self.sync_live_lidar_walls(
+                ObservedWalls({d: observed[d] for d in agreed}, agreed, clear))
 
     def mapping(self, x, y, A, B, C, D, E, W, S, N) -> None:
         values = (x, y, A, B, C, D, E, W, S, N)
@@ -1205,7 +1564,12 @@ class TileMap:
                 self.y += dy
                 self._segment_entered_tiles.add((self.x, self.y))
                 self._tile(self.x, self.y)
-                self._wall(old_x, old_y, direction, 0)  # 実際に通過した辺は開放確定
+                if self._existing_edge(old_x, old_y, direction) == 1:
+                    # エンコーダによる境界通過推定のみで既存の壁を破壊しない。
+                    print(f"[MAP POSE CONFLICT] {old_x},{old_y} {direction}: "
+                          "既存壁あり。走行距離だけでは開放へ訂正しない")
+                else:
+                    self._wall(old_x, old_y, direction, 0)  # 既知の壁なし/新規の通過のみ
             elif remaining < 0:
                 # 停止後のLiDAR補正で境界の手前と分かった場合、
                 # 走行中の暫定タイルから現在地を戻す。
@@ -1226,23 +1590,23 @@ class TileMap:
             direction: None for direction in self.DIRECTIONS
         }
         for relative, value in relative_walls.items():
-            if relative not in (0, 1, 2, 3):
+            if not self._can_record_wall(relative_walls, relative, value):
                 continue
             direction = self.DIRECTIONS[(self.heading + relative) % 4]
-            confirmations = getattr(relative_walls, "confirmed_edges", None)
-            existing = self.tiles.get((self.x, self.y))
-            if (existing is not None and existing["known"].get(direction, False)
-                    and existing[direction] != value and confirmations is not None
-                    and relative not in confirmations):
-                continue
-            if value is not None:
-                absolute_walls[direction] = int(value)
+            absolute_walls[direction] = int(value)
         if (self.x, self.y) in self._segment_entered_tiles:
-            # 新しいタイルへ実際に通過した入口はまず開放として記録する。
+            # 新しいタイルへ実際に通過した入口は開放として記録する。
             rear = self.DIRECTIONS[(self.heading + 2) % 4]
-            absolute_walls[rear] = 0
+            if absolute_walls.get(rear) is None:
+                absolute_walls[rear] = 0
         self.visited.add((self.x, self.y))
         self._replace_tile(self.x, self.y, absolute_walls)
+        self._record_confirmed_walls(relative_walls, persist=False)
+
+    def _record_confirmed_walls(self, observed: dict, *, persist: bool = True) -> bool:
+        confirmed = getattr(observed, "confirmed_edges", ())
+        walls = ObservedWalls({d: 1 for d in confirmed if observed.get(d) == 1}, confirmed)
+        return self.sync_live_lidar_walls(walls, persist=persist)
 
     def finish_forward(self, distance_mm: float, relative_walls: dict,
                        lidar_distance_mm: Optional[float] = None,
@@ -1251,9 +1615,12 @@ class TileMap:
             if self._suspended:
                 return
             # 停止後だけ呼ばれる。初期位置の観測は0mmでも一度作成する。
-            # 以降は区間で5cm未満の移動なら旧タイル・座標・JSONを一切変更しない。
+            # 5cm未満では座標を維持し、独立観測で一致した壁だけを反映する。
             initial_zero_observation = not self.tiles and distance_mm == 0.0
             if distance_mm < MAP_MIN_ADVANCE_MM and not initial_zero_observation:
+                self._record_confirmed_walls(relative_walls)
+                if "silver" in camera_colors and self._record_silver_checkpoint((self.x, self.y)):
+                    self.save()
                 self._segment_origin = None
                 self._segment_entered_tiles.clear()
                 return
@@ -1282,32 +1649,29 @@ class TileMap:
                             + (destination_tile[1] - neighbor[1]) * dy) < 0:
                         break
                     passage = frozenset((cursor, neighbor))
+                    direction = self.DIRECTIONS[self.heading]
+                    if self._existing_edge(cursor[0], cursor[1], direction) == 1:
+                        print(f"[MAP PASSAGE PROTECTED] {cursor} -> {neighbor}: "
+                              "保存済みの壁ありをエンコーダ推定だけで訂正しない")
+                        cursor = neighbor
+                        continue
                     if passage not in self.confirmed_passages:
                         print(f"[NAV MAP] 実走行の接続を記録: {cursor} <-> {neighbor}")
                     self.confirmed_passages.add(passage)
                     cursor = neighbor
             self._replace_current_observation(relative_walls)
-            if camera_colors:
-                dx, dy = self.STEPS[self.heading]
-                camera_tile = (
-                    math.floor((self.position_mm[0] + dx * COLOR_VIEW_FORWARD_MM) / RUN_DISTANCE_MM + 0.5),
-                    math.floor((self.position_mm[1] + dy * COLOR_VIEW_FORWARD_MM) / RUN_DISTANCE_MM + 0.5),
-                )
-                tile = self.tiles.get(camera_tile)
-                if tile is None:
-                    # 色だけ見えた未登録座標を探索用タイルには追加しない。
-                    self.pending_camera_colors.setdefault(camera_tile, list(dict.fromkeys(camera_colors)))
-                elif "camera_colors" not in tile:
-                    pending = self.pending_camera_colors.pop(camera_tile, None)
-                    tile["camera_colors"] = pending if pending is not None else list(dict.fromkeys(camera_colors))
+            entered = destination_tile != origin_tile
+            if entered or initial_zero_observation or camera_colors == ("silver",):
+                self._record_arrival_color(destination_tile, camera_colors, entered=entered)
             self._segment_origin = None
             self._segment_entered_tiles.clear()
             self.save()
             print(f"MAP STOP: ({self.x},{self.y}) heading={self.DIRECTIONS[self.heading]} "
                   f"travelled={distance_mm / 10:.1f} cm "
-                  f"partial={self.partial_mm:.1f} mm (fresh tile overwrite)")
+                   f"partial={self.partial_mm:.1f} mm (preserve known map)")
 
-    def turn(self, direction: str, angle_deg: int, measured_deg: Optional[float] = None) -> None:
+    def turn(self, direction: str, angle_deg: int, measured_deg: Optional[float] = None, *,
+             verified_residual: Optional[float] = None) -> None:
         if direction not in ("LEFT", "RIGHT") or angle_deg not in (90, 180):
             raise ValueError("旋回はLEFT/RIGHT、90/180度を指定してください")
         with self.lock:
@@ -1322,6 +1686,10 @@ class TileMap:
                                          "recorded_turn_deg": signed_quarters * 90,
                                          "source": "COMMAND"}
             self.heading_status = "COMMAND_BASED"
+            if verified_residual is not None:
+                self.heading_status = "HOUGH_VERIFIED"
+                self.heading_confirmation.update(source="UTURN_HOUGH_VERIFIED",
+                                                 residual_deg=verified_residual)
             self.save()
 
     def begin_turn(self) -> None:
@@ -1353,6 +1721,7 @@ class TileMap:
         with self.lock:
             return json.loads(json.dumps({
                 "program_version": PROGRAM_VERSION,
+                "revision": self.revision,
                 "pose": {"x": self.x, "y": self.y,
                          "heading": self.DIRECTIONS[self.heading],
                          "heading_status": self.heading_status,
@@ -1369,6 +1738,11 @@ class TileMap:
                     {"x": x, "y": y, "camera_colors": colors}
                     for (x, y), colors in self.pending_camera_colors.items()
                 ],
+                "black_tiles": [list(coords) for coords in sorted(self.black_tiles)],
+                "in_danger_zone": self.in_danger_zone,
+                "blue_tiles": [[x, y] for (x, y) in sorted(self.blue_tiles)],
+                "silver_tiles": [[x, y] for (x, y) in sorted(self.silver_tiles)],
+                "last_checkpoint": list(next(reversed(self.checkpoints))) if self.checkpoints else None,
                 "visited_count": len(self.visited),
                 "confirmed_passages": [
                     [list(p) for p in sorted(edge)]
@@ -1376,9 +1750,10 @@ class TileMap:
                 ],
             }))
 
-    def save(self) -> None:
-        if self._suspended:
+    def save(self, *, checkpoint_restore: bool = False) -> None:
+        if self._suspended and not checkpoint_restore:
             return
+        self.revision += 1
         if self.path is not None:
             payload = self.snapshot()
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1448,11 +1823,15 @@ def navigation_directions(scan: Scan, m: TileMap,
         walls = classify_scan_walls(scan)
     with m.lock:
         heading = m.heading
+        x, y = m.x, m.y
+        blocked_tiles = m.black_tiles.copy()
     for relative in (0, 3, 1, 2):  # 前・左・右・後ろ
         bearing = float(relative * 90)
         absolute = (heading + relative) % 4
-        if walls.get(relative) == 1 or raw_corridor_has_obstacle(
-                scan, bearing, ROBOT_RADIUS_MM + STOP_COMMAND_CLEARANCE_MM):
+        dx, dy = m.STEPS[absolute]
+        if ((x + dx, y + dy) in blocked_tiles or walls.get(relative) == 1
+                or raw_corridor_has_obstacle(scan, bearing,
+                                             ROBOT_RADIUS_MM + STOP_COMMAND_CLEARANCE_MM)):
             blocked.add(absolute)
         elif walls.get(relative) == 0 or raw_corridor_is_clear(scan, bearing):
             opened.add(absolute)
@@ -1473,63 +1852,158 @@ def tile_boundary_clearance_mm(m: TileMap, relative: int) -> float:
     return max(0.0, RUN_DISTANCE_MM / 2.0 - offset - ROBOT_RADIUS_MM) + TILE_WALL_MARGIN_MM
 
 
-def classify_scan_walls(scan: Scan, front_stop: bool = False) -> dict:
-    """停止・走行中共通。1回の最新LiDAR観測で4辺を再分類する。
+def classify_scan_walls(scan: Scan, front_stop: bool = False) -> ObservedWalls:
+    """タイル境界の実測と、境界を横切った開放の実測を区別する。"""
+    with tile_map.lock:
+        heading = tile_map.heading
+        angle_error = (tile_map.heading_angle_deg - heading * 90.0 + 180.0) % 360.0 - 180.0
+        off_x = tile_map.position_mm[0] - tile_map.x * RUN_DISTANCE_MM
+        off_y = tile_map.position_mm[1] - tile_map.y * RUN_DISTANCE_MM
+        turning = tile_map.heading_status == "UNCONFIRMED"
+    walls = dict.fromkeys(range(4))
+    if turning or not math.isfinite(angle_error) or abs(angle_error) > 20.0:
+        return ObservedWalls(walls)
 
-    観測されない辺はNone（未確認）として返し、以前の観測は持ち越さない。
-    """
-    result = process_pipeline(scan.points[:, :2].astype(np.float32, copy=False))
-    front = front_wall_clearance_mm(result.lines)
-    left, right, _, _ = side_wall_clearances_mm(result.lines)
-    rear_lines = [(SOURCE_SIZE - 1 - x1, SOURCE_SIZE - 1 - y1,
-                   SOURCE_SIZE - 1 - x2, SOURCE_SIZE - 1 - y2)
-                  for x1, y1, x2, y2 in result.lines]
-    rear = front_wall_clearance_mm(rear_lines)
+    polar = scan.points
+    valid = np.isfinite(polar[:, 0]) & np.isfinite(polar[:, 1]) & (polar[:, 1] > ROBOT_RADIUS_MM)
+    if polar.shape[1] >= 3:
+        # 壁と無関係に車体の対角に繰り返し映る近距離・低強度点だけを除く。
+        diagonal = np.abs(polar[:, 0] % 90.0 - 45.0) <= 23.0
+        self_reflection = (diagonal & (polar[:, 1] <= MAP_NEAR_DIAGONAL_REFLECTION_MM)
+                           & (polar[:, 2] <= MAP_NEAR_DIAGONAL_REFLECTION_INTENSITY))
+        valid &= ~self_reflection
+    x, y = polar_to_xy(polar[valid]).T
+    theta = math.radians(angle_error)
+    cos_theta, sin_theta = math.cos(theta), math.sin(theta)
+    x, y = x * cos_theta + y * sin_theta, y * cos_theta - x * sin_theta
+    right_x, right_y = tile_map.STEPS[(heading + 1) % 4]
+    forward_x, forward_y = tile_map.STEPS[heading]
+    offset_right = off_x * right_x + off_y * right_y
+    offset_forward = off_x * forward_x + off_y * forward_y
+    clear_edges = set()
+    for direction, (normal, tangent, normal_offset, tangent_offset) in enumerate((
+        (y, x, offset_forward, offset_right), (x, y, offset_right, offset_forward),
+        (-y, x, -offset_forward, offset_right), (-x, y, -offset_right, offset_forward),
+    )):
+        boundary = RUN_DISTANCE_MM / 2.0 - normal_offset
+        if not 55.0 <= boundary <= RUN_DISTANCE_MM:
+            continue
+        along_edge = tangent + tangent_offset
+        tolerance = MAP_WALL_DEPTH_TOLERANCE_MM
+        near_edge = ((np.abs(normal - boundary) <= tolerance)
+                     & (np.abs(along_edge) <= RUN_DISTANCE_MM / 2.0 - 25.0))
+        depth, span = normal[near_edge], along_edge[near_edge]
+        if len(depth) >= 5:
+            for start in np.arange(boundary - tolerance, boundary + tolerance, 12.0):
+                band = (depth >= start) & (depth <= start + 22.0)
+                across = np.sort(span[band])
+                # 離れた角の点群は別々に扱い、中央を横切る連続した区間だけを壁にする。
+                segments = np.split(across, np.flatnonzero(np.diff(across) > MAP_WALL_MAX_POINT_GAP_MM) + 1)
+                if any(len(part) >= 5 and part[0] <= -20.0 and part[-1] >= 20.0
+                       and part[-1] - part[0] >= 80.0 for part in segments):
+                    walls[direction] = 1
+                    break
+        if walls[direction] == 1:
+            continue
 
-    def classify(distance, bearing_deg: float):
-        boundary = tile_boundary_clearance_mm(tile_map, int(bearing_deg / 90) % 4)
-        if distance is not None:
-            return int(distance <= boundary)
-        # Hough直線が見つからない=通路開放ではない。
-        # 対応方向に十分遠い実測点が複数あり、近距離の障害物点が
-        # 見えない場合だけ、「開放」として経路候補へ追加する。
-        if not len(scan.points):
-            return None
-        # 細い前方扇形の十分に遠い実測点で、Hough不足による未確認を減らす。
-        if raw_corridor_is_clear(scan, bearing_deg, boundary + ROBOT_RADIUS_MM):
-            return 0
-        return None
+        ahead = normal > 0
+        distance = normal[ahead]
+        crossing = tangent[ahead] * boundary / distance + tangent_offset
+        past_boundary = distance >= boundary + 65.0
+        central_hits = (np.abs(crossing) <= MAP_OPEN_CENTER_HALF_WIDTH_MM) & ~past_boundary
+        near_count = np.count_nonzero(central_hits)
+        if near_count >= 3:
+            continue
+        if near_count == 2 and polar.shape[1] >= 3:
+            reflectivity = polar[valid, 2][ahead][central_hits]
+            if np.all(reflectivity > MAP_NEAR_DIAGONAL_REFLECTION_INTENSITY):
+                continue
+        across = crossing[(np.abs(crossing) <= 90.0) & past_boundary]
+        if (len(across) >= 5 and np.any(across <= -35.0) and np.any(across >= 35.0)
+                and np.count_nonzero(np.abs(across) <= 22.0) >= 2):
+            walls[direction] = 0
+            clear_edges.add(direction)
+    return ObservedWalls(walls, clear_edges=clear_edges)
 
-    return {0: 1 if front_stop else classify(front, 0.0),
-            1: classify(right, 90.0), 2: classify(rear, 180.0),
-            3: classify(left, 270.0)}
+
+def remaining_stop_settle(motors, seconds: float) -> float:
+    """停止済みの時間を差し引き、点群が入れ替わるまでの残り時間を返す。"""
+    stopped_since = getattr(motors, "stopped_since", None)
+    if not isinstance(stopped_since, (int, float)) or not math.isfinite(stopped_since):
+        return seconds
+    return max(0.0, seconds - max(0.0, time.monotonic() - stopped_since))
 
 
 def observe_tile_walls(lidar: MS200, view, stopping: threading.Event,
-                       front_stop: bool = False) -> dict:
-    """新規辺は実測で記録。既知辺の変更だけに独立2回の一致を要求する。"""
-    wait_after_turn(lidar, view, stopping, POINT_LIFETIME_SECONDS + 0.05)
+                       front_stop: bool = False, motors=None) -> dict:
+    """停止中の前右後左を観測。既知辺の訂正には独立2回の一致を要求する。"""
     if stopping.is_set():
         return {}
-    first = lidar.snapshot()
-    check_lidar(lidar, first)
-    # 停止理由だけで壁ありを強制せず、実際の2回の観測で判断する。
-    first_walls = classify_scan_walls(first)
-    wait_after_turn(lidar, view, stopping, POINT_LIFETIME_SECONDS + 0.05)
-    if stopping.is_set():
-        return {}
-    second = lidar.snapshot()
-    check_lidar(lidar, second)
-    if getattr(first, "timestamp", None) is None or second.timestamp <= first.timestamp:
-        print("[MAP REOBSERVE] 2回目が未更新。新規辺のみ記録し、旧地図の訂正は保留")
-        return ObservedWalls(first_walls)
-    second_walls = classify_scan_walls(second)
-    confirmed = {d for d in range(4) if first_walls.get(d) in (0, 1)
-                 and first_walls.get(d) == second_walls.get(d)}
-    values = {d: second_walls.get(d) if second_walls.get(d) in (0, 1)
-              else first_walls.get(d) for d in range(4)}
-    print(f"[MAP REOBSERVE] 実測={values}, 訂正を許可する2回一致辺={sorted(confirmed)}")
-    return ObservedWalls(values, confirmed)
+    cached = getattr(lidar, "_stopped_wall_scans", None)
+    serial = getattr(motors, "motion_serial", None)
+    stationary = isinstance(getattr(motors, "stopped_since", None), (int, float))
+    reuse = (stationary and isinstance(serial, int) and isinstance(cached, tuple)
+             and cached[0] == serial)
+    if reuse:
+        latest = lidar.snapshot()
+        check_lidar(lidar, latest)
+        previous_walls = classify_scan_walls(cached[3])
+        latest_walls = classify_scan_walls(latest)
+        # 計算時間だけでは失効させず、最新の実観測が変化した場合に取り直す。
+        reuse = all(latest_walls.get(d) == previous_walls.get(d)
+                    or (latest_walls.get(d) not in (0, 1)
+                        and not (d in (1, 3) and previous_walls.get(d) == 1))
+                    for d in range(4))
+        if reuse:
+            first, second = cached[2], cached[3]
+            if latest.timestamp - second.timestamp >= POINT_LIFETIME_SECONDS + 0.05:
+                first, second = second, latest
+            else:
+                # 重なった点群を独立した2回として数えず、既存の2観測を共有する。
+                latest_walls = previous_walls
+            print(f"[MAP REOBSERVE] 停止継続・最新観測一致。待ち直しなし age={time.monotonic() - cached[1]:.3f}s")
+    if not reuse:
+        wait_after_turn(lidar, view, stopping,
+                        remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.05))
+        if stopping.is_set():
+            return {}
+        first = lidar.snapshot()
+    if not reuse:
+        check_lidar(lidar, first)
+    first_walls = classify_scan_walls(first, front_stop=front_stop)
+    if not reuse:
+        wait_after_turn(lidar, view, stopping, POINT_LIFETIME_SECONDS + 0.05)
+        if stopping.is_set():
+            return {}
+        second = lidar.snapshot()
+    if not reuse:
+        check_lidar(lidar, second)
+    second_walls = latest_walls if reuse else classify_scan_walls(second, front_stop=front_stop)
+    values = {d: 1 if 1 in (first_walls.get(d), second_walls.get(d))
+              else 0 if 0 in (first_walls.get(d), second_walls.get(d))
+              else None for d in range(4)}
+    independent = (getattr(first, "timestamp", None) is not None
+                   and second.timestamp - first.timestamp >= POINT_LIFETIME_SECONDS)
+    confirmed = set()
+    clear = set()
+    if independent:
+        if stationary and isinstance(serial, int):
+            lidar._stopped_wall_scans = (serial, time.monotonic(), first, second)
+        confirmed = {d for d in range(4) if first_walls.get(d) in (0, 1)
+                     and first_walls.get(d) == second_walls.get(d)}
+        clear = (confirmed & getattr(first_walls, "clear_edges", frozenset())
+                 & getattr(second_walls, "clear_edges", frozenset()))
+        print(f"[MAP REOBSERVE] 4方位実測={values}, 独立2回一致={sorted(confirmed)}, 開放実測={sorted(clear)}")
+    observation = ObservedWalls(values, confirmed, clear)
+    wall_log = vars(lidar).get("wall_observation_log")
+    if wall_log is not None:
+        wall_log.record(
+            "STOPPED_WALL_OBSERVATION", tile_map,
+            {"first": (first, first_walls), "second": (second, second_walls)}, observation,
+            independent_scans=independent, reused_scans=reuse,
+            motion_serial=serial if isinstance(serial, int) else None,
+        )
+    return observation
 
 
 def longitudinal_walls_unlimited(scan: Scan) -> tuple[dict[str, float], Optional[float]]:
@@ -1609,28 +2083,31 @@ def estimate_forward_motion(reference: Scan, current: Scan,
     distance_image = cv2.distanceTransform(255 - binary, cv2.DIST_L2, 3)
     mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
     candidates = []
+    rotated_candidates = []
+    for angle in range(-14, 15, 2):
+        radians = math.radians(angle)
+        rotation = np.array([[math.cos(radians), -math.sin(radians)],
+                             [math.sin(radians), math.cos(radians)]])
+        rotated = current_xy @ rotation.T
+        for side_mm in (-20.0, 0.0, 20.0):
+            px = np.rint(center + (rotated[:, 0] + side_mm) / mm_per_pixel).astype(int)
+            rotated_candidates.append((float(angle), px, rotated[:, 1],
+                                       (px >= 0) & (px < SOURCE_SIZE)))
     # 通常は元の±8cm探索へ戻す。0mmへの誤照合で原点に留まらない。
     minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
     for forward_mm in np.arange(minimum_mm, encoder_mm + 81.0, 5.0):
         best_score = float("inf")
         best_angle = 0.0
-        for angle in range(-14, 15, 2):
-            radians = math.radians(angle)
-            rotation = np.array([[math.cos(radians), -math.sin(radians)],
-                                 [math.sin(radians), math.cos(radians)]])
-            rotated = current_xy @ rotation.T
-            for side_mm in (-20.0, 0.0, 20.0):
-                transformed = rotated + [side_mm, forward_mm]
-                px = np.rint(SOURCE_SIZE // 2 + transformed[:, 0] / mm_per_pixel).astype(int)
-                py = np.rint(SOURCE_SIZE // 2 - transformed[:, 1] / mm_per_pixel).astype(int)
-                valid = (px >= 0) & (px < SOURCE_SIZE) & (py >= 0) & (py < SOURCE_SIZE)
-                if np.count_nonzero(valid) < max(40, len(current_xy) * 0.40):
-                    continue
-                errors = distance_image[py[valid], px[valid]] * mm_per_pixel
-                score = float(np.mean(np.minimum(errors, 40.0)))
-                if score < best_score:
-                    best_score = score
-                    best_angle = float(angle)
+        for angle, px, rotated_y, valid_x in rotated_candidates:
+            py = np.rint(center - (rotated_y + forward_mm) / mm_per_pixel).astype(int)
+            valid = valid_x & (py >= 0) & (py < SOURCE_SIZE)
+            if np.count_nonzero(valid) < max(40, len(current_xy) * 0.40):
+                continue
+            errors = distance_image[py[valid], px[valid]] * mm_per_pixel
+            score = float(np.mean(np.minimum(errors, 40.0)))
+            if score < best_score:
+                best_score = score
+                best_angle = angle
         if math.isfinite(best_score):
             candidates.append((best_score, float(forward_mm), best_angle))
     if not candidates:
@@ -1649,15 +2126,90 @@ def estimate_forward_motion(reference: Scan, current: Scan,
     return best_distance, measured_rotation
 
 
-# Color detection from robocup_usb_color.py.
-# OpenCV hue is 0..179, saturation/value 0..255.
-COLOR_HSV_BANDS = {
-    "red": ((0, 12), (170, 179)),  # wraps across hue=0
-    "yellow": ((18, 35),),
-    "green": ((38, 85),),
+COLOR_TILE_LABELS = ("black", "blue", "red", "silver")
+COLOR_BGR = {
+    "silver": (204, 196, 191),
+    "blue": (168, 91, 32),
+    "red": (35, 45, 230),
+    "black": (22, 22, 22),
+    "danger": (171, 182, 250),
 }
-COLOR_BGR = {"red": (0, 0, 255), "yellow": (0, 255, 255), "green": (0, 255, 0)}
 COLOR_MORPH_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+
+def measure_red_coverage(
+    frame: np.ndarray,
+    *,
+    roi: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+) -> float:
+    """カメラROIの赤色被覆率。赤はHSVの両端（0/179）に跨る。"""
+    if frame is None or frame.size == 0:
+        return 0.0
+    height, width = frame.shape[:2]
+    rx1, ry1, rx2, ry2 = roi
+    x1, y1 = int(width * rx1), int(height * ry1)
+    x2, y2 = int(width * rx2), int(height * ry2)
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Invalid ROI")
+    subframe = frame[y1:y2, x1:x2]
+    if subframe.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(subframe, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for hue_lo, hue_hi in RED_HSV_BANDS:
+        mask = cv2.bitwise_or(mask, cv2.inRange(
+            hsv, (hue_lo, RED_MIN_SATURATION, RED_MIN_VALUE), (hue_hi, 255, 255)))
+    h, saturation, value = cv2.split(hsv)
+    b, g, red = cv2.split(subframe)
+    dark_red = (((h <= 15) | (h >= 165)) & (saturation >= 65) & (value >= 25)
+                & (cv2.subtract(red, g) >= 7) & (cv2.subtract(red, b) >= 7))
+    return float(np.count_nonzero((mask > 0) | dark_red)) / float(mask.size)
+
+
+def measure_silver_coverage(
+    frame: np.ndarray,
+    *,
+    roi: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    min_brightness: int = SILVER_MIN_BRIGHTNESS,
+    max_saturation: int = SILVER_MAX_SATURATION,
+) -> float:
+    """指定ROI内の銀タイル（高輝度・低彩度の金属鏡面反射）被覆率 (0.0〜1.0) を返す。
+
+    通常のマットな白・灰床（V_90 < 195、高輝度領域1%前後）や青タイル（青被覆率35%以上）、
+    有彩色床（彩度中央値 > 40）を除外し、銀テープ/アルミ箔特有の広い高輝度無彩色反射を検出する。
+    """
+    if frame is None or frame.size == 0:
+        return 0.0
+    height, width = frame.shape[:2]
+    rx1, ry1, rx2, ry2 = roi
+    x1, y1 = int(width * rx1), int(height * ry1)
+    x2, y2 = int(width * rx2), int(height * ry2)
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Invalid ROI")
+    subframe = frame[y1:y2, x1:x2]
+    if subframe.size == 0:
+        return 0.0
+    total_pixels = int(subframe.shape[0] * subframe.shape[1])
+    if total_pixels <= 0:
+        return 0.0
+    hsv = cv2.cvtColor(subframe, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # 青タイルが35%以上ある場合は銀タイルではない
+    strict_blue = (H >= 90) & (H <= 135) & (S >= BLUE_MIN_SATURATION) & (V >= BLUE_MIN_VALUE)
+    if float(np.count_nonzero(strict_blue)) / float(total_pixels) >= 0.35:
+        return 0.0
+    # 画面全体の彩度中央値が高い有彩色タイルは除外
+    if float(np.median(S)) > float(max_saturation):
+        return 0.0
+    # 90パーセンタイル明度が min_brightness に届かないマット白床は除外
+    if float(np.percentile(V, 90)) < float(min_brightness):
+        return 0.0
+    B = subframe[:, :, 0].astype(np.int16)
+    G = subframe[:, :, 1].astype(np.int16)
+    R = subframe[:, :, 2].astype(np.int16)
+    channel_spread = np.maximum(np.maximum(B, G), R) - np.minimum(np.minimum(B, G), R)
+    silver_mask = (V >= min_brightness) & (S <= max_saturation) & (channel_spread <= 38)
+    return float(np.count_nonzero(silver_mask)) / float(total_pixels)
 
 
 def analyze_color_frame(
@@ -1668,11 +2220,7 @@ def analyze_color_frame(
     min_value: int = 60,
     roi: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
 ) -> list[dict]:
-    """Return detections with color, area(px^2), bbox(x,y,w,h), center(x,y).
-
-    The largest connected region is kept per color. A color may be reported
-    alongside others. ROI coordinates are fractional positions in the image.
-    """
+    """赤・黄・緑を除外し、銀タイル(silver)が閾値以上のときのみ検出結果を返す。"""
     if frame is None or frame.size == 0:
         return []
     height, width = frame.shape[:2]
@@ -1682,71 +2230,745 @@ def analyze_color_frame(
     if x2 <= x1 or y2 <= y1:
         raise ValueError("Invalid ROI")
     subframe = frame[y1:y2, x1:x2]
+    if subframe.size == 0:
+        return []
+    silver_ratio = measure_silver_coverage(frame, roi=roi)
     hsv = cv2.cvtColor(subframe, cv2.COLOR_BGR2HSV)
-    results: list[dict] = []
-    for color, ranges in COLOR_HSV_BANDS.items():
-        mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-        for hue_lo, hue_hi in ranges:
-            mask = cv2.bitwise_or(mask, cv2.inRange(
-                hsv,
-                (hue_lo, min_saturation, min_value),
-                (hue_hi, 255, 255),
-            ))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, COLOR_MORPH_KERNEL)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, COLOR_MORPH_KERNEL)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            continue
-        largest = max(contours, key=cv2.contourArea)
-        area = cv2.contourArea(largest)
-        if area < min_area:
-            continue
-        bx, by, bw, bh = cv2.boundingRect(largest)
-        results.append({
-            "color": color,
-            "area": int(round(area)),
-            "bbox": [bx + x1, by + y1, bw, bh],
-            "center": [bx + x1 + bw // 2, by + y1 + bh // 2],
-        })
-    return sorted(results, key=lambda d: d["area"], reverse=True)
+    saturation, brightness = hsv[:, :, 1], hsv[:, :, 2]
+    shadowed = silver_ratio < SILVER_COVERAGE_THRESHOLD
+    if shadowed:
+        # 銀の暗い見本では鏡面反射が広く分散する。均一な白床や黒床の小さな
+        # 反射と区別するため、無彩色の強い反射と影が併存する場合に限って補う。
+        glare = (brightness >= 225) & (saturation <= SILVER_MAX_SATURATION)
+        shade = (brightness <= 105) & (saturation <= 65)
+        if (np.mean(glare) < 0.045 or np.mean(shade) < 0.15
+                or np.median(saturation) > 65):
+            return []
+    mask = cv2.inRange(hsv, (0, 0, SILVER_MIN_BRIGHTNESS), (179, SILVER_MAX_SATURATION, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, COLOR_MORPH_KERNEL)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, COLOR_MORPH_KERNEL)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return []
+    largest = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(largest)
+    if area < min_area or (shadowed and area < mask.size * 0.035):
+        return []
+    bx, by, bw, bh = cv2.boundingRect(largest)
+    return [{
+        "color": "silver",
+        "area": int(round(area)),
+        "silver_ratio": round(silver_ratio, 4),
+        "bbox": [bx + x1, by + y1, bw, bh],
+        "center": [bx + x1 + bw // 2, by + y1 + bh // 2],
+    }]
 
 
-def annotate_color_frame(frame: np.ndarray, results: list[dict], stable: set) -> np.ndarray:
+def annotate_color_frame(
+    frame: np.ndarray,
+    results: list[dict],
+    stable: set,
+    blue_ratio: Optional[float] = None,
+    red_ratio: Optional[float] = None,
+    red_threshold: float = RED_COVERAGE_THRESHOLD,
+) -> np.ndarray:
     image = frame.copy()
     for d in results:
         x, y, w, h = d["bbox"]
         color = d["color"]
-        cv2.rectangle(image, (x, y), (x + w, y + h), COLOR_BGR[color], 2)
+        cv2.rectangle(image, (x, y), (x + w, y + h), COLOR_BGR.get(color, (255, 180, 0)), 2)
         label = f"{color.upper()} {d['area']}px" + (" OK" if color in stable else "")
         cv2.putText(image, label, (x, max(20, y - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_BGR[color], 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_BGR.get(color, (255, 180, 0)), 2)
+    if blue_ratio is not None:
+        pct = blue_ratio * 100.0
+        active = blue_ratio >= BLUE_COVERAGE_THRESHOLD
+        badge_color = (230, 95, 15) if active else (70, 70, 70)
+        cv2.rectangle(image, (8, 8), (275, 40), badge_color, -1)
+        cv2.rectangle(image, (8, 8), (275, 40), (255, 255, 255), 1)
+        status = "BLUE>=82% OK" if active else "BLUE"
+        cv2.putText(image, f"{status}: {pct:.1f}%", (16, 31),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    if red_ratio is not None:
+        active = red_ratio >= red_threshold
+        cv2.rectangle(image, (8, 44), (275, 76), (40, 40, 165) if active else (70, 70, 70), -1)
+        cv2.rectangle(image, (8, 44), (275, 76), (255, 255, 255), 1)
+        cv2.putText(image, f"RED {'DETECTED' if active else 'SCAN'}: {red_ratio * 100.0:.1f}%",
+                    (16, 67), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
     return image
 
 
-def open_color_camera(source: str, width: int, height: int, fps: int) -> cv2.VideoCapture:
+def _candidate_camera_sources(preferred: str) -> list[str]:
+    """指定デバイスが開けない場合、USBカメラの別番号(/dev/video0..7等)を自動探索する候補一覧。"""
+    candidates: list[str] = []
+
+    def _add(item: str) -> None:
+        if item and item not in candidates:
+            candidates.append(item)
+
+    _add(str(preferred))
+    # /dev/v4l/by-id や /dev/v4l/by-path の video-index0 はUSBカメラの実映像ノード
+    for v4l_dir in (Path("/dev/v4l/by-id"), Path("/dev/v4l/by-path")):
+        try:
+            if v4l_dir.is_dir():
+                for entry in sorted(v4l_dir.iterdir()):
+                    if "video-index0" in entry.name or "usb" in entry.name.lower():
+                        _add(str(entry))
+                        try:
+                            _add(str(entry.resolve()))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    for idx in range(8):
+        _add(f"/dev/video{idx}")
+    for idx in range(4):
+        _add(str(idx))
+    return candidates
+
+
+def _try_open_single_camera(source: str, width: int, height: int, fps: int) -> Optional[cv2.VideoCapture]:
     device = source if source.startswith("/dev/") else int(source)
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
-    if not cap.isOpened():
+    for backend in (cv2.CAP_V4L2, cv2.CAP_ANY):
+        cap = cv2.VideoCapture(device, backend)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        cap.set(cv2.CAP_PROP_FPS, fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # V4L2のメタデータ用ノード(/dev/video1等)を除外するため、実際にフレームが読めるか確認
+        for _ in range(4):
+            ok, frame = cap.read()
+            if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                return cap
+            time.sleep(0.03)
         cap.release()
-        raise RuntimeError(f"Camera could not be opened: {source}")
-    # MJPG may reduce USB bandwidth. Unsupported settings are simply ignored.
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, fps)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return cap
+    return None
+
+
+def open_color_camera(source: str, width: int, height: int, fps: int) -> cv2.VideoCapture:
+    tried: list[str] = []
+    for candidate in _candidate_camera_sources(source):
+        if candidate.startswith("/dev/") and not Path(candidate).exists() and candidate != source:
+            continue
+        tried.append(candidate)
+        cap = _try_open_single_camera(candidate, width, height, fps)
+        if cap is not None:
+            try:
+                setattr(cap, "_opened_source", candidate)
+            except Exception:
+                pass
+            if candidate != source:
+                print(f"[COLOR CAMERA] 指定 {source} の代わりに {candidate} を自動検出して開きました", flush=True)
+            else:
+                print(f"[COLOR CAMERA] カメラを開きました: {candidate}", flush=True)
+            return cap
+    raise RuntimeError(f"Camera could not be opened: {source} (tried: {', '.join(tried)})")
+
+
+def measure_blue_coverage(
+    frame: np.ndarray,
+    *,
+    roi: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    min_saturation: int = BLUE_MIN_SATURATION,
+    min_value: int = BLUE_MIN_VALUE,
+) -> float:
+    """指定ROI内の青色ピクセル被覆率 (0.0〜1.0) を返す。
+
+    通常の青判定に加え、暗い青が視野の過半に広がっている場合は、
+    その青より明るく彩度の低い反射部分を分母から除いて評価する。
+    """
+    if frame is None or frame.size == 0:
+        return 0.0
+    height, width = frame.shape[:2]
+    rx1, ry1, rx2, ry2 = roi
+    x1, y1 = int(width * rx1), int(height * ry1)
+    x2, y2 = int(width * rx2), int(height * ry2)
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Invalid ROI")
+    subframe = frame[y1:y2, x1:x2]
+    if subframe.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(subframe, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for hue_lo, hue_hi in BLUE_HSV_BANDS:
+        mask = cv2.bitwise_or(
+            mask,
+            cv2.inRange(hsv, (hue_lo, min_saturation, min_value), (hue_hi, 255, 255)),
+        )
+    total_pixels = int(mask.shape[0] * mask.shape[1])
+    if total_pixels <= 0:
+        return 0.0
+    strict_mask = mask > 0
+    ratio = float(np.count_nonzero(strict_mask)) / float(total_pixels)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    if ratio >= 0.35:
+        B = subframe[:, :, 0].astype(np.int16)
+        G = subframe[:, :, 1].astype(np.int16)
+        R = subframe[:, :, 2].astype(np.int16)
+        # 照明反射周辺の低彩度青ハローと下端暗部の青を統合（緑・黄・赤タイルは B<R または G>>B で除外）
+        halo = (H >= 65) & (H <= 142) & (S >= 18) & (V >= 90) & (B >= R) & ((G - B) <= 12)
+        shadow = (H >= 85) & (H <= 140) & (S >= 30) & (V >= 20) & (B > R)
+        blue_mask = strict_mask | halo | shadow
+        # 照明の完全白飛びコア（V>=160, S<60）かつ周囲に青タイルが存在する領域は分母から除外
+        glare_only = (V >= 160) & (S < 60) & ((G - B) <= 18) & (~blue_mask)
+        eff_total = max(1, total_pixels - int(np.count_nonzero(glare_only)))
+        ratio = float(np.count_nonzero(blue_mask)) / float(eff_total)
+        if ratio >= BLUE_COVERAGE_THRESHOLD:
+            return ratio
+
+    # 暗い灰色と区別するため、青チャンネルが緑・赤より強い画素だけを加える。
+    b, g, r = cv2.split(subframe)
+    dark_blue = ((H >= 72) & (H <= 148) & (S >= 18) & (V >= 8)
+                 & (b >= g) & (cv2.subtract(b, r) >= 2))
+    blue_count = np.count_nonzero(dark_blue)
+    raw_blue_ratio = blue_count / total_pixels
+    if raw_blue_ratio < 0.50:
+        return max(ratio, raw_blue_ratio)
+
+    # 一部の青い物体を床全体と見なさないよう、青が視野に広がっていることを確認。
+    mid_y, mid_x = (dim // 2 for dim in dark_blue.shape)
+    quadrants = (dark_blue[:mid_y, :mid_x], dark_blue[:mid_y, mid_x:],
+                 dark_blue[mid_y:, :mid_x], dark_blue[mid_y:, mid_x:])
+    if sum(bool(part.size and np.count_nonzero(part) >= part.size * 0.25)
+           for part in quadrants) < 3:
+        return max(ratio, raw_blue_ratio)
+
+    glare = (~dark_blue) & (V >= max(12, 1.2 * float(np.median(V[dark_blue])))) & (S <= 105)
+    adjusted = blue_count / (total_pixels - np.count_nonzero(glare))
+    return max(ratio, raw_blue_ratio, float(adjusted))
+
+
+def classify_tile_frame(frame: np.ndarray, roi: tuple[float, float, float, float],
+                        blue_threshold: float, red_threshold: float
+                        ) -> tuple[Optional[str], float, float, float, list[dict]]:
+    blue_ratio = measure_blue_coverage(frame, roi=roi)
+    red_ratio = measure_red_coverage(frame, roi=roi)
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = roi
+    floor = frame[int(height * y1):int(height * y2), int(width * x1):int(width * x2)]
+    value = np.max(floor, axis=2)
+    spread = value - np.min(floor, axis=2)
+    dark = value <= BLACK_MAX_VALUE
+    black_ratio = float(np.mean(dark & (spread <= BLACK_MAX_CHANNEL_SPREAD)))
+    if blue_ratio >= blue_threshold:
+        color, detections = "blue", []
+    elif red_ratio >= red_threshold:
+        color, detections = "red", []
+    else:
+        detections = analyze_color_frame(frame, roi=roi)
+        color = "silver" if detections else None
+        if (color is None and float(np.mean(dark)) >= BLACK_COVERAGE_THRESHOLD
+                and black_ratio >= BLACK_NEUTRAL_COVERAGE_THRESHOLD
+                and float(np.median(value)) >= BLACK_MIN_MEDIAN_VALUE
+                and blue_ratio < BLACK_BLUE_VETO_RATIO and red_ratio < 0.10):
+            # 通常の青被覆率で落とした暗部にも、青チャンネルの優勢が残っていれば除外。
+            blue, green, red = cv2.split(floor)
+            weak_blue = ((blue >= green) & (blue > red)
+                         & (spread.astype(np.int16) * 100 >= value.astype(np.int16) * 7))
+            if float(np.mean(weak_blue)) < BLACK_BLUE_VETO_RATIO:
+                color = "black"
+    return color, blue_ratio, red_ratio, black_ratio, detections
+
+
+def log_tile_event(tag: str, message: str) -> None:
+    print(f"[{tag}] {message}", flush=True)
+
+
+def log_blue_event(
+    *,
+    event_id: str,
+    tile_id: str,
+    x: int,
+    y: int,
+    heading: str,
+    distance_mm: float,
+    blue_coverage_ratio: float,
+    blue_candidate: Optional[str],
+    blue_confirmed: bool,
+    display_event: str,
+    stop_reason: str,
+    motor_state: str,
+    sensor_freshness: Optional[float],
+) -> dict:
+    """仕様書7章の最小フィールドを網羅した青タイル構造化イベントログを出力する。"""
+    record = {
+        "timestamp": round(time.time(), 3),
+        "monotonic": round(time.monotonic(), 3),
+        "event_id": event_id,
+        "tile_id": tile_id,
+        "x": int(x),
+        "y": int(y),
+        "x/y": f"{int(x)},{int(y)}",
+        "heading": heading,
+        "distance_mm": round(float(distance_mm), 1),
+        "blue_coverage_ratio": round(float(blue_coverage_ratio), 4),
+        "blue_candidate": blue_candidate,
+        "blue_confirmed": bool(blue_confirmed),
+        "display_event": display_event,
+        "stop_reason": stop_reason,
+        "motor_state": motor_state,
+        "sensor_freshness": (
+            None if sensor_freshness is None or not math.isfinite(sensor_freshness)
+            else round(float(sensor_freshness), 3)
+        ),
+    }
+    line = json.dumps(record, ensure_ascii=False)
+    print(f"[BLUE EVENT] {line}", flush=True)
+    return record
+
+
+class BlueTileTracker:
+    """青タイル検知（被覆率82%以上×連続50mmで候補→タイル中央到達＆座標一致で確定）を管理する。
+
+    注意：被災者識別灯とは完全に独立し、1.5倍速度・距離補正は一切行わない。
+    """
+
+    def __init__(
+        self,
+        coverage_threshold: float = BLUE_COVERAGE_THRESHOLD,
+        candidate_distance_mm: float = BLUE_CANDIDATE_DISTANCE_MM,
+        center_tolerance_mm: float = BLUE_CENTER_TOLERANCE_MM,
+        sensor_max_age_seconds: float = BLUE_SENSOR_MAX_AGE_SECONDS,
+        departure_ignore_mm: float = BLUE_DEPARTURE_IGNORE_MM,
+        leave_clear_distance_mm: float = BLUE_LEAVE_CLEAR_DISTANCE_MM,
+    ):
+        self.lock = threading.RLock()
+        self.coverage_threshold = float(coverage_threshold)
+        self.candidate_distance_mm = float(candidate_distance_mm)
+        self.center_tolerance_mm = float(center_tolerance_mm)
+        self.sensor_max_age_seconds = float(sensor_max_age_seconds)
+        self.departure_ignore_mm = float(departure_ignore_mm)
+        self.leave_clear_distance_mm = float(leave_clear_distance_mm)
+        self.event_seq = 0
+        self.segment_origin: tuple[int, int] = (0, 0)
+        self.segment_target: Optional[tuple[int, int]] = None
+        self.origin_is_blue: bool = False
+        self.blue_streak_mm: float = 0.0
+        self.non_blue_streak_mm: float = 0.0
+        self.blue_candidate: Optional[tuple[int, int]] = None
+        self.blue_confirmed: bool = False
+        self.confirmed_tile: Optional[tuple[int, int]] = None
+        self.confirmed_tiles: list[tuple[int, int]] = []
+        self.active_event_id: str = "blue-0000-none"
+        self.last_blue_ratio: float = 0.0
+        self.last_sensor_freshness: Optional[float] = None
+        self.last_display_event: str = "IDLE"
+        self.last_stop_reason: str = "NONE"
+        self.last_motor_state: str = "IDLE"
+        self.events: deque[dict] = deque(maxlen=40)
+
+    @staticmethod
+    def format_tile_id(tile: Optional[tuple[int, int]]) -> Optional[str]:
+        if tile is None:
+            return None
+        return f"{tile[0]},{tile[1]}"
+
+    def begin_segment(
+        self,
+        origin_tile: tuple[int, int],
+        target_tile: Optional[tuple[int, int]],
+        heading: str,
+        origin_is_blue: Optional[bool] = None,
+    ) -> None:
+        with self.lock:
+            self.segment_origin = origin_tile
+            self.segment_target = target_tile
+            if origin_is_blue is None:
+                self.origin_is_blue = (
+                    origin_tile in self.confirmed_tiles
+                    or ("tile_map" in globals() and origin_tile in getattr(tile_map, "blue_tiles", set()))
+                )
+            else:
+                self.origin_is_blue = bool(origin_is_blue)
+            self.blue_streak_mm = 0.0
+            self.non_blue_streak_mm = 0.0
+            self.blue_candidate = None
+            self.blue_confirmed = False
+            self.confirmed_tile = None
+            self.last_display_event = "SEGMENT_START"
+            self.last_stop_reason = "NONE"
+            self.last_motor_state = "FORWARD"
+
+    def update_forward(
+        self,
+        *,
+        step_mm: float,
+        travelled_mm: float,
+        blue_ratio: float,
+        sensor_age: Optional[float],
+        is_fresh: bool,
+        pose_xy: tuple[int, int],
+        heading: str,
+        motor_state: str = "FORWARD",
+    ) -> Optional[tuple[int, int]]:
+        """前進ステップごとに青被覆率82%以上の連続走行距離を積算し、50mm以上で候補を立てる。
+
+        ・前タイル(origin_tile)が青タイルだった場合、出発直後の departure_ignore_mm (既定140mm) 以内は
+          まだカメラが前タイルの青を見ているため積算しない。
+        ・候補が立った後に青82%未満が連続 leave_clear_distance_mm (既定50mm) 以上続いた場合は、
+          前タイルの青を通過して白タイル等へ入ったと判定し、候補を解除する。
+        """
+        with self.lock:
+            self.last_blue_ratio = float(blue_ratio) if math.isfinite(blue_ratio) else 0.0
+            self.last_sensor_freshness = sensor_age
+            self.last_motor_state = motor_state
+            target = self.segment_target
+            if target is None or step_mm <= 0.0:
+                return self.blue_candidate
+            fresh_ok = (
+                is_fresh
+                and sensor_age is not None
+                and math.isfinite(sensor_age)
+                and 0.0 <= sensor_age <= self.sensor_max_age_seconds
+            )
+            if fresh_ok and self.last_blue_ratio >= self.coverage_threshold:
+                self.non_blue_streak_mm = 0.0
+                effective_step = float(step_mm)
+                if self.origin_is_blue and self.departure_ignore_mm > 0.0:
+                    if float(travelled_mm) <= self.departure_ignore_mm:
+                        effective_step = 0.0
+                    else:
+                        prev_travelled = max(0.0, float(travelled_mm) - float(step_mm))
+                        if prev_travelled < self.departure_ignore_mm:
+                            effective_step = float(travelled_mm) - self.departure_ignore_mm
+                if effective_step > 0.0:
+                    self.blue_streak_mm += effective_step
+                    if (
+                        self.blue_streak_mm >= self.candidate_distance_mm
+                        and self.blue_candidate != target
+                    ):
+                        self.blue_candidate = target
+                        self.event_seq += 1
+                        tile_id = self.format_tile_id(target) or f"{pose_xy[0]},{pose_xy[1]}"
+                        self.active_event_id = f"blue-{self.event_seq:04d}-{target[0]}_{target[1]}"
+                        self.last_display_event = "BLUE_CANDIDATE_LATCHED"
+                        record = log_blue_event(
+                            event_id=self.active_event_id,
+                            tile_id=tile_id,
+                            x=pose_xy[0],
+                            y=pose_xy[1],
+                            heading=heading,
+                            distance_mm=self.blue_streak_mm,
+                            blue_coverage_ratio=self.last_blue_ratio,
+                            blue_candidate=tile_id,
+                            blue_confirmed=False,
+                            display_event=self.last_display_event,
+                            stop_reason="CONTINUE_TO_TILE_CENTER",
+                            motor_state=motor_state,
+                            sensor_freshness=sensor_age,
+                        )
+                        self.events.append(record)
+            else:
+                # 青被覆率82%未満へ落ちた場合、連続青距離を0へリセットする。
+                self.blue_streak_mm = 0.0
+                if self.blue_candidate is not None:
+                    self.non_blue_streak_mm += float(step_mm)
+                    if self.non_blue_streak_mm >= self.leave_clear_distance_mm:
+                        cleared_id = self.format_tile_id(self.blue_candidate)
+                        self.blue_candidate = None
+                        self.last_display_event = "BLUE_CANDIDATE_CLEARED_LEFT_TILE"
+                        self.last_stop_reason = "LEFT_BLUE_BEFORE_CENTER"
+                        record = log_blue_event(
+                            event_id=self.active_event_id,
+                            tile_id=cleared_id or f"{pose_xy[0]},{pose_xy[1]}",
+                            x=pose_xy[0],
+                            y=pose_xy[1],
+                            heading=heading,
+                            distance_mm=float(travelled_mm),
+                            blue_coverage_ratio=self.last_blue_ratio,
+                            blue_candidate=None,
+                            blue_confirmed=False,
+                            display_event=self.last_display_event,
+                            stop_reason=self.last_stop_reason,
+                            motor_state=motor_state,
+                            sensor_freshness=sensor_age,
+                        )
+                        self.events.append(record)
+            return self.blue_candidate
+
+    def verify_at_tile_stop(
+        self,
+        *,
+        arrived_tile: tuple[int, int],
+        heading: str,
+        travelled_mm: float,
+        partial_mm: float,
+        center_reached: bool,
+        motor_state: str = "STOPPED",
+        confirmed_by_camera: bool = False,
+    ) -> bool:
+        """タイル停止時に候補タイルID・現在座標・中央到達条件を検証し、一致時のみ青タイル確定とする。"""
+        with self.lock:
+            self.last_motor_state = motor_state
+            arrived_id = self.format_tile_id(arrived_tile) or "0,0"
+            if (confirmed_by_camera and center_reached and travelled_mm >= MAP_MIN_ADVANCE_MM
+                    and arrived_tile == self.segment_target and arrived_tile != self.segment_origin):
+                if self.blue_candidate != arrived_tile:
+                    self.event_seq += 1
+                    self.active_event_id = f"blue-{self.event_seq:04d}-{arrived_tile[0]}_{arrived_tile[1]}"
+                self.blue_candidate = arrived_tile
+            candidate = self.blue_candidate
+            candidate_id = self.format_tile_id(candidate)
+            if candidate is None:
+                if self.blue_streak_mm > 0.0:
+                    self.event_seq += 1
+                    event_id = f"blue-{self.event_seq:04d}-{arrived_tile[0]}_{arrived_tile[1]}"
+                    self.last_display_event = "BLUE_REJECTED_UNDER_50MM"
+                    self.last_stop_reason = "STREAK_UNDER_50MM"
+                    record = log_blue_event(
+                        event_id=event_id,
+                        tile_id=arrived_id,
+                        x=arrived_tile[0],
+                        y=arrived_tile[1],
+                        heading=heading,
+                        distance_mm=self.blue_streak_mm,
+                        blue_coverage_ratio=self.last_blue_ratio,
+                        blue_candidate=None,
+                        blue_confirmed=False,
+                        display_event=self.last_display_event,
+                        stop_reason=self.last_stop_reason,
+                        motor_state=motor_state,
+                        sensor_freshness=self.last_sensor_freshness,
+                    )
+                    self.events.append(record)
+                self.blue_streak_mm = 0.0
+                self.blue_confirmed = False
+                return False
+
+            # 1. タイル中央へ到達しているか検証
+            at_center_ok = (
+                bool(center_reached)
+                and travelled_mm >= MAP_MIN_ADVANCE_MM
+                and (confirmed_by_camera or abs(partial_mm) <= self.center_tolerance_mm)
+            )
+            if not at_center_ok:
+                self.last_display_event = "BLUE_REJECTED_NOT_CENTER"
+                self.last_stop_reason = "CENTER_NOT_REACHED"
+                record = log_blue_event(
+                    event_id=self.active_event_id,
+                    tile_id=arrived_id,
+                    x=arrived_tile[0],
+                    y=arrived_tile[1],
+                    heading=heading,
+                    distance_mm=travelled_mm,
+                    blue_coverage_ratio=self.last_blue_ratio,
+                    blue_candidate=candidate_id,
+                    blue_confirmed=False,
+                    display_event=self.last_display_event,
+                    stop_reason=self.last_stop_reason,
+                    motor_state=motor_state,
+                    sensor_freshness=self.last_sensor_freshness,
+                )
+                self.events.append(record)
+                self.blue_candidate = None
+                self.blue_streak_mm = 0.0
+                self.blue_confirmed = False
+                return False
+
+            # 2. タイル中央停止時点でカメラ画角が非青(白床等: 青被覆率50%未満)になっていないか検証
+            if not confirmed_by_camera and self.last_blue_ratio < 0.50:
+                self.last_display_event = "BLUE_REJECTED_CENTER_NOT_BLUE"
+                self.last_stop_reason = "CENTER_FRAME_NOT_BLUE"
+                record = log_blue_event(
+                    event_id=self.active_event_id,
+                    tile_id=arrived_id,
+                    x=arrived_tile[0],
+                    y=arrived_tile[1],
+                    heading=heading,
+                    distance_mm=travelled_mm,
+                    blue_coverage_ratio=self.last_blue_ratio,
+                    blue_candidate=candidate_id,
+                    blue_confirmed=False,
+                    display_event=self.last_display_event,
+                    stop_reason=self.last_stop_reason,
+                    motor_state=motor_state,
+                    sensor_freshness=self.last_sensor_freshness,
+                )
+                self.events.append(record)
+                self.blue_candidate = None
+                self.blue_streak_mm = 0.0
+                self.non_blue_streak_mm = 0.0
+                self.blue_confirmed = False
+                return False
+
+            # 3. 候補のtile_idと停止時の現在座標 (arrived_tile) が一致しているか検証
+            target_ok = self.segment_target is None or arrived_tile == self.segment_target
+            if arrived_tile != candidate or not target_ok:
+                self.last_display_event = "BLUE_REJECTED_COORD_MISMATCH"
+                self.last_stop_reason = "TILE_ID_MISMATCH"
+                record = log_blue_event(
+                    event_id=self.active_event_id,
+                    tile_id=arrived_id,
+                    x=arrived_tile[0],
+                    y=arrived_tile[1],
+                    heading=heading,
+                    distance_mm=travelled_mm,
+                    blue_coverage_ratio=self.last_blue_ratio,
+                    blue_candidate=candidate_id,
+                    blue_confirmed=False,
+                    display_event=self.last_display_event,
+                    stop_reason=self.last_stop_reason,
+                    motor_state=motor_state,
+                    sensor_freshness=self.last_sensor_freshness,
+                )
+                self.events.append(record)
+                self.blue_candidate = None
+                self.blue_streak_mm = 0.0
+                self.blue_confirmed = False
+                return False
+
+            # 3. 青タイル確定
+            self.blue_confirmed = True
+            self.confirmed_tile = arrived_tile
+            self.confirmed_tiles.append(arrived_tile)
+            self.last_display_event = "BLUE_TILE_CONFIRMED"
+            self.last_stop_reason = "BLUE_TILE_CENTER_5S_STOP"
+            record = log_blue_event(
+                event_id=self.active_event_id,
+                tile_id=arrived_id,
+                x=arrived_tile[0],
+                y=arrived_tile[1],
+                heading=heading,
+                distance_mm=travelled_mm,
+                blue_coverage_ratio=self.last_blue_ratio,
+                blue_candidate=candidate_id,
+                blue_confirmed=True,
+                display_event=self.last_display_event,
+                stop_reason=self.last_stop_reason,
+                motor_state="STOPPED_BLUE_HOLD",
+                sensor_freshness=self.last_sensor_freshness,
+            )
+            self.events.append(record)
+            return True
+
+    def record_display_step(
+        self,
+        *,
+        tile: tuple[int, int],
+        heading: str,
+        display_event: str,
+        stop_reason: str,
+        motor_state: str,
+    ) -> dict:
+        with self.lock:
+            self.last_display_event = display_event
+            self.last_stop_reason = stop_reason
+            self.last_motor_state = motor_state
+            tile_id = self.format_tile_id(tile) or "0,0"
+            record = log_blue_event(
+                event_id=self.active_event_id,
+                tile_id=tile_id,
+                x=tile[0],
+                y=tile[1],
+                heading=heading,
+                distance_mm=self.blue_streak_mm,
+                blue_coverage_ratio=self.last_blue_ratio,
+                blue_candidate=self.format_tile_id(self.blue_candidate),
+                blue_confirmed=self.blue_confirmed,
+                display_event=display_event,
+                stop_reason=stop_reason,
+                motor_state=motor_state,
+                sensor_freshness=self.last_sensor_freshness,
+            )
+            self.events.append(record)
+            return record
+
+    def clear_after_hold(self) -> None:
+        with self.lock:
+            self.blue_candidate = None
+            self.blue_confirmed = False
+            self.blue_streak_mm = 0.0
+            self.last_motor_state = "RESUMED"
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "event_id": self.active_event_id,
+                "coverage_threshold": self.coverage_threshold,
+                "candidate_distance_mm": self.candidate_distance_mm,
+                "blue_coverage_ratio": round(self.last_blue_ratio, 4),
+                "blue_streak_mm": round(self.blue_streak_mm, 1),
+                "blue_candidate": self.format_tile_id(self.blue_candidate),
+                "blue_confirmed": self.blue_confirmed,
+                "confirmed_tile": self.format_tile_id(self.confirmed_tile),
+                "confirmed_tiles": [self.format_tile_id(t) for t in self.confirmed_tiles],
+                "display_event": self.last_display_event,
+                "stop_reason": self.last_stop_reason,
+                "motor_state": self.last_motor_state,
+                "sensor_freshness": self.last_sensor_freshness,
+                "blink_active": BLUE_DISPLAY_ACTIVE.is_set(),
+                "blink_phase": get_blue_display_phase() if BLUE_DISPLAY_ACTIVE.is_set() else None,
+            }
+
+
+class RedForwardExtension:
+    """赤の連続20mm走行を検出し、1走行区間につき一度だけ延長を要求。"""
+
+    def __init__(self, coverage_threshold: float = RED_COVERAGE_THRESHOLD,
+                 candidate_distance_mm: float = RED_CANDIDATE_DISTANCE_MM,
+                 extension_mm: float = RED_FORWARD_EXTENSION_MM):
+        self.coverage_threshold = float(coverage_threshold)
+        self.candidate_distance_mm = float(candidate_distance_mm)
+        self.extension_mm = float(extension_mm)
+        self.begin_segment()
+
+    def begin_segment(self) -> None:
+        self.red_streak_mm = 0.0
+        self.extension_applied = False
+        self.last_red_ratio = 0.0
+
+    def update_forward(self, *, step_mm: float, red_ratio: float,
+                       sensor_age: Optional[float], is_fresh: bool) -> bool:
+        """20mm成立時だけTrue。映像が古い・赤が途切れたら連続距離をリセット。"""
+        if self.extension_applied:
+            return False
+        valid_red = (is_fresh and sensor_age is not None
+                     and math.isfinite(sensor_age) and 0.0 <= sensor_age <= RED_SENSOR_MAX_AGE_SECONDS
+                     and math.isfinite(red_ratio) and red_ratio >= self.coverage_threshold)
+        self.last_red_ratio = float(red_ratio) if math.isfinite(red_ratio) else 0.0
+        if not valid_red:
+            self.red_streak_mm = 0.0
+            return False
+        self.red_streak_mm += max(0.0, float(step_mm))
+        if self.red_streak_mm < self.candidate_distance_mm:
+            return False
+        self.extension_applied = True
+        return True
+
+    def snapshot(self) -> dict:
+        return {
+            "red_streak_mm": round(self.red_streak_mm, 1),
+            "red_coverage_ratio": round(self.last_red_ratio, 4),
+            "candidate_distance_mm": self.candidate_distance_mm,
+            "extension_mm": self.extension_mm,
+            "extension_applied": self.extension_applied,
+        }
 
 
 class ColorCamera:
-    """USBカメラを単独所有し、画像と確定色を走行処理へ非同期で渡す。"""
+    """USBカメラを単独所有し、画像・銀/青・赤被覆率を非同期で渡す。"""
 
-    def __init__(self, source: str, roi: tuple[float, float, float, float]):
+    def __init__(self, source: str, roi: tuple[float, float, float, float],
+                 red_threshold: float = RED_COVERAGE_THRESHOLD,
+                 blue_threshold: float = BLUE_COVERAGE_THRESHOLD):
         self.source = source
         self.roi = roi
+        self.red_threshold = float(red_threshold)
+        self.blue_threshold = float(blue_threshold)
+        self.black_coverage_ratio = 0.0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
-        self.history: deque[tuple[float, set[str]]] = deque(maxlen=7)
+        # 壁の再観測後も停止直前のカメラ結果を参照できるよう保持する。
+        self.history: deque[tuple[float, set[str]]] = deque(maxlen=16)
+        self.last_blue_tile_at: Optional[float] = None
+        self.blue_coverage_ratio: float = 0.0
+        self.blue_timestamp: float = 0.0
+        self.red_coverage_ratio: float = 0.0
+        self.red_timestamp: float = 0.0
         self.message = "カメラ起動中"
         self.frame: Optional[bytes] = None
         self.revision = 0
@@ -1754,8 +2976,8 @@ class ColorCamera:
 
     def _stable_colors(self, since: float = 0.0) -> tuple[str, ...]:
         cutoff = max(since, time.monotonic() - 1.0)
-        samples = [colors for stamp, colors in self.history if stamp >= cutoff]
-        votes = {color: sum(color in sample for sample in samples) for color in COLOR_HSV_BANDS}
+        samples = [colors for stamp, colors in self.history if stamp >= cutoff][-7:]
+        votes = {color: sum(color in sample for sample in samples) for color in COLOR_TILE_LABELS}
         confirmed = (color for color, count in votes.items() if count >= 5)
         return tuple(sorted(confirmed, key=votes.__getitem__, reverse=True))
 
@@ -1763,67 +2985,202 @@ class ColorCamera:
         with self.lock:
             return self._stable_colors(since)
 
+    def _remember_color(self, stamp: float, color: Optional[str]) -> None:
+        self.history.append((stamp, {color} if color else set()))
+        if color == "blue":
+            self.last_blue_tile_at = stamp
+
+    def latest_blue_at(self) -> Optional[float]:
+        with self.lock:
+            return self.last_blue_tile_at
+
+    def black_seen_since(self, since: float, *, passed_blue_at: Optional[float] = None,
+                         previously_blue: bool = False) -> bool:
+        """新鮮な黒の連続観測を確認し、通過していない青を優先する。"""
+        with self.lock:
+            last_blue = self.last_blue_tile_at
+            if last_blue is not None and last_blue >= since:
+                if passed_blue_at != last_blue:
+                    return False
+                since = last_blue + BLACK_AFTER_BLUE_MIN_SECONDS
+            frames = BLACK_CONFIRM_FRAMES + int(previously_blue)
+            if len(self.history) < frames:
+                return False
+            samples = list(self.history)[-frames:]
+            first_at, latest_at = samples[0][0], samples[-1][0]
+            return (first_at >= since
+                    and latest_at - first_at >= BLACK_CONFIRM_SECONDS
+                    and 0.0 <= time.monotonic() - latest_at <= BLACK_SAMPLE_MAX_GAP_SECONDS
+                    and all("black" in colors for _, colors in samples)
+                    and all(0.0 < right[0] - left[0] <= BLACK_SAMPLE_MAX_GAP_SECONDS
+                            for left, right in zip(samples, samples[1:])))
+
+    def arrival_colors(self, stopped_at: float, *, reached_target: bool) -> tuple[str, ...]:
+        """停止間際および停止後の一致で到着色を確定する。"""
+        cutoff = stopped_at - (0.25 if reached_target else 0.0)
+        with self.lock:
+            samples = [(stamp, colors) for stamp, colors in self.history
+                       if cutoff <= stamp <= stopped_at + 0.7]
+        if samples:
+            latest = samples[-1][1]
+            # 青の直後に露出が落ち、無色や黒候補になっても停止時の青の実測を使う。
+            last_colored = next((colors for _, colors in reversed(samples)
+                                 if colors & {"blue", "red", "silver"}), set())
+            for color in ("blue", "red", "silver"):
+                hits = [stamp for stamp, colors in samples if color in colors]
+                matches = color in latest or (color == "blue" and "blue" in last_colored)
+                if matches and (sum(stamp >= stopped_at for stamp in hits) >= 2
+                                or (reached_target and len(hits) >= 2
+                                    and hits[-1] >= stopped_at - 0.12)):
+                    return (color,)
+        return tuple(color for color in self.checkpoint_colors(stopped_at, at_tile_center=reached_target)
+                     if color != "black")
+
+    def silver_at_stop(self, stopped_at: float, *, at_tile_center: bool) -> bool:
+        """既存の壁観測と並行して得た、停止のすぐ前後の銀を確認する。"""
+        with self.lock:
+            # 壁などによる早期停止では、停止前に見えた次タイルの色を使用しない。
+            window_start = stopped_at - (0.35 if at_tile_center else 0.0)
+            silver = [stamp for stamp, colors in self.history
+                      if window_start <= stamp <= stopped_at + 0.65 and "silver" in colors]
+            if len(silver) < 3:
+                return False
+            after_stop = sum(stamp >= stopped_at for stamp in silver)
+            # 直前だけで確定するのは、中央停止に近接した最後の映像にも銀がある場合。
+            confirmed = after_stop >= 2 or (at_tile_center and silver[-1] >= stopped_at - 0.18)
+            if confirmed:
+                print(f"[CHECKPOINT CAMERA] 銀フレーム 停止前={len(silver) - after_stop} 停止後={after_stop}")
+            return confirmed
+
+    def checkpoint_colors(self, stopped_at: float, *, at_tile_center: bool = False) -> tuple[str, ...]:
+        colors = self.colors_since(stopped_at)
+        if "silver" not in colors and self.silver_at_stop(stopped_at, at_tile_center=at_tile_center):
+            return ("silver",)
+        return colors
+
+    def blue_measurement(self, now: Optional[float] = None) -> tuple[float, Optional[float], bool]:
+        """最新の青被覆率 (0..1)、経過秒数 (sensor_freshness)、有効フラグを返す。"""
+        current = time.monotonic() if now is None else float(now)
+        with self.lock:
+            if self.blue_timestamp <= 0.0:
+                return 0.0, None, False
+            age = max(0.0, current - self.blue_timestamp)
+            fresh = age <= BLUE_SENSOR_MAX_AGE_SECONDS
+            return (self.blue_coverage_ratio if fresh else 0.0), age, fresh
+
+    def red_measurement(self, now: Optional[float] = None) -> tuple[float, Optional[float], bool]:
+        """最新の赤被覆率、フレーム経過秒数、フレッシュ判定を返す。"""
+        current = time.monotonic() if now is None else float(now)
+        with self.lock:
+            if self.red_timestamp <= 0.0:
+                return 0.0, None, False
+            age = max(0.0, current - self.red_timestamp)
+            fresh = age <= RED_SENSOR_MAX_AGE_SECONDS
+            return (self.red_coverage_ratio if fresh else 0.0), age, fresh
+
     def snapshot(self) -> dict:
         with self.lock:
-            fresh = bool(self.history and time.monotonic() - self.history[-1][0] <= 1.0)
-            return {"message": self.message if fresh or not self.history else "カメラ映像を待機中",
-                    "colors": self._stable_colors(), "revision": self.revision,
-                    "has_image": fresh and self.frame is not None}
+            now = time.monotonic()
+            fresh = bool(self.history and now - self.history[-1][0] <= 1.0)
+            blue_age = None if self.blue_timestamp <= 0.0 else round(max(0.0, now - self.blue_timestamp), 3)
+            blue_fresh = bool(self.blue_timestamp > 0.0 and (now - self.blue_timestamp) <= BLUE_SENSOR_MAX_AGE_SECONDS)
+            red_age = None if self.red_timestamp <= 0.0 else round(max(0.0, now - self.red_timestamp), 3)
+            red_fresh = bool(self.red_timestamp > 0.0 and (now - self.red_timestamp) <= RED_SENSOR_MAX_AGE_SECONDS)
+            return {
+                "message": self.message if fresh or not self.history else "カメラ映像を待機中",
+                "colors": self._stable_colors(),
+                "blue_coverage_ratio": round(self.blue_coverage_ratio if blue_fresh else 0.0, 4),
+                "blue_active": bool(blue_fresh and self.blue_coverage_ratio >= self.blue_threshold),
+                "red_coverage_ratio": round(self.red_coverage_ratio if red_fresh else 0.0, 4),
+                "red_active": bool(red_fresh and self.red_coverage_ratio >= self.red_threshold),
+                "black_coverage_ratio": round(self.black_coverage_ratio if fresh else 0.0, 4),
+                "red_sensor_freshness": red_age,
+                "sensor_freshness": blue_age,
+                "revision": self.revision,
+                "has_image": fresh and self.frame is not None,
+            }
 
     def _capture(self) -> None:
-        cap = None
-        try:
-            cap = open_color_camera(self.source, 640, 480, 30)
-            next_capture = time.monotonic()
-            failures = 0
-            while not self.stopping.wait(max(0.0, next_capture - time.monotonic())):
-                stamp = time.monotonic()
-                next_capture = stamp + COLOR_CAPTURE_INTERVAL_SECONDS
-                ok, frame = cap.read()
-                if not ok or frame is None or not frame.size:
-                    failures += 1
-                    with self.lock:
-                        self.history.clear()
-                        self.frame = None
-                        self.message = "カメラ映像を待機中"
-                    if failures >= 20:
-                        raise RuntimeError("カメラ映像を取得できません")
-                    continue
+        while not self.stopping.is_set():
+            cap = None
+            try:
+                cap = open_color_camera(self.source, 640, 480, 30)
+                active_dev = getattr(cap, "_opened_source", self.source)
+                next_capture = time.monotonic()
                 failures = 0
-                detections = analyze_color_frame(frame, roi=self.roi)
+                while not self.stopping.wait(max(0.0, next_capture - time.monotonic())):
+                    stamp = time.monotonic()
+                    next_capture = stamp + COLOR_CAPTURE_INTERVAL_SECONDS
+                    ok, frame = cap.read()
+                    if not ok or frame is None or not frame.size:
+                        failures += 1
+                        with self.lock:
+                            self.history.clear()
+                            self.blue_coverage_ratio = 0.0
+                            self.red_coverage_ratio = 0.0
+                            self.red_timestamp = 0.0
+                            self.frame = None
+                            self.message = f"カメラ映像を待機中 ({active_dev})"
+                        if failures >= 20:
+                            raise RuntimeError(f"カメラ映像を取得できません ({active_dev})")
+                        continue
+                    failures = 0
+                    color, blue_ratio, red_ratio, black_ratio, detections = classify_tile_frame(
+                        frame, self.roi, self.blue_threshold, self.red_threshold)
+                    with self.lock:
+                        self._remember_color(stamp, color)
+                        self.black_coverage_ratio = black_ratio
+                        self.blue_coverage_ratio = blue_ratio
+                        self.blue_timestamp = stamp
+                        self.red_coverage_ratio = red_ratio
+                        self.red_timestamp = stamp
+                        stable = set(self._stable_colors())
+                    preview = None
+                    if ENABLE_BROWSER_DISPLAY:
+                        marked = annotate_color_frame(frame, detections, stable,
+                                                      blue_ratio=blue_ratio, red_ratio=red_ratio,
+                                                      red_threshold=self.red_threshold)
+                        ok, jpeg = cv2.imencode(".jpg", marked, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+                        preview = jpeg.tobytes() if ok else None
+                    with self.lock:
+                        self.message = (f"色判定中 ({active_dev}) / 青:{blue_ratio * 100.0:.1f}% "
+                                        f"赤:{red_ratio * 100.0:.1f}% 黒:{black_ratio * 100.0:.1f}%")
+                        self.frame = preview
+                        self.revision += 1
+            except (ValueError, RuntimeError, OSError, cv2.error) as exc:
                 with self.lock:
-                    self.history.append((stamp, {item["color"] for item in detections}))
-                    stable = set(self._stable_colors())
-                marked = annotate_color_frame(frame, detections, stable)
-                ok, jpeg = cv2.imencode(".jpg", marked, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-                with self.lock:
-                    self.message = "色判定中"
-                    self.frame = jpeg.tobytes() if ok else None
-                    self.revision += 1
-        except (ValueError, RuntimeError, OSError, cv2.error) as exc:
-            with self.lock:
-                self.history.clear()
-                self.frame = None
-                self.message = f"カメラエラー {exc}"
-            print(f"[COLOR CAMERA] {self.source}: {exc}", flush=True)
-        finally:
-            if cap is not None:
-                cap.release()
+                    self.history.clear()
+                    self.blue_coverage_ratio = 0.0
+                    self.red_coverage_ratio = 0.0
+                    self.red_timestamp = 0.0
+                    self.frame = None
+                    self.message = f"カメラエラー {exc}"
+                print(f"[COLOR CAMERA] {self.source}: {exc}", flush=True)
+            finally:
+                if cap is not None:
+                    cap.release()
+            if not self.stopping.is_set():
+                self.stopping.wait(2.0)
 
 
 class SharedView:
-    def __init__(self):
+    def __init__(self, image_output_enabled: bool = True):
         self.lock = threading.Lock()
-        placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
-        cv2.putText(placeholder, "Waiting for MS200 LiDAR...", (55, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
-        ok, encoded = cv2.imencode(".jpg", placeholder, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        self.frame: Optional[bytes] = encoded.tobytes() if ok else None
+        self.image_output_enabled = image_output_enabled
+        self.frame: Optional[bytes] = None
+        if image_output_enabled:
+            placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
+            cv2.putText(placeholder, "Waiting for MS200 LiDAR...", (55, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+            ok, encoded = cv2.imencode(".jpg", placeholder, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            self.frame = encoded.tobytes() if ok else None
         self.turn_frames: dict[str, bytes] = {}
         self.turn_revision = 0
         self.turn_error_deg: Optional[float] = None
         self.turn_message = "旋回待機中"
 
     def update_turn_scan(self, name: str, scan) -> None:
+        if not self.image_output_enabled:
+            return
         result = capture_hough_scan(scan)
         binary = hough_line_image(result)
         image = add_grid(np.zeros_like(binary))
@@ -1846,7 +3203,7 @@ class SharedView:
     def turn_snapshot(self) -> dict:
         with self.lock:
             return {"revision": self.turn_revision, "error_deg": self.turn_error_deg,
-                    "message": self.turn_message}
+                    "message": self.turn_message, "images": list(self.turn_frames)}
 
     def set_turn_message(self, message: str) -> None:
         with self.lock:
@@ -1863,7 +3220,194 @@ class SharedView:
 
 LCD_SIZE = 240
 GOAL_IMAGE_PATH = PROJECT_ROOT / "Display_Process" / "Png" / "goal.png"
+BLUE_ON_IMAGE_PATH = PROJECT_ROOT / "Display_Process" / "Png" / "blue_on.png"
+BLUE_OFF_IMAGE_PATH = PROJECT_ROOT / "Display_Process" / "Png" / "blue_off.png"
 GOAL_DISPLAY_ACTIVE = threading.Event()
+BLUE_DISPLAY_ACTIVE = threading.Event()
+_BLUE_DISPLAY_LOCK = threading.Lock()
+_BLUE_DISPLAY_PHASE = "on"
+_BLUE_IMAGE_CACHE: dict[str, tuple[Optional[Path], Optional[int], np.ndarray, bytes]] = {}
+
+
+def get_blue_display_phase() -> str:
+    with _BLUE_DISPLAY_LOCK:
+        return _BLUE_DISPLAY_PHASE
+
+
+def set_blue_display_phase(phase: str) -> None:
+    global _BLUE_DISPLAY_PHASE
+    if phase not in ("on", "off"):
+        raise ValueError(f"phase must be 'on' or 'off': {phase}")
+    with _BLUE_DISPLAY_LOCK:
+        _BLUE_DISPLAY_PHASE = phase
+
+
+def _build_fallback_blue_lcd(phase: str) -> np.ndarray:
+    """万一PNGが未配置でも、日本語なしの全画面青スタイリッシュ画像を生成する。"""
+    img = np.zeros((LCD_SIZE, LCD_SIZE, 3), dtype=np.uint8)
+    if phase == "on":
+        img[:, :] = (220, 88, 10)  # BGR: 鮮やかなエレクトリックブルー
+        cv2.rectangle(img, (4, 4), (LCD_SIZE - 5, LCD_SIZE - 5), (255, 230, 140), 3)
+        cv2.rectangle(img, (12, 12), (LCD_SIZE - 13, LCD_SIZE - 13), (255, 195, 65), 1)
+        cv2.putText(img, "TwiceHope", (26, 112), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.05, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.rectangle(img, (54, 152), (186, 196), (255, 150, 24), -1)
+        cv2.rectangle(img, (54, 152), (186, 196), (255, 245, 195), 2)
+        cv2.putText(img, "B L U E", (72, 182), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75, (255, 255, 255), 2, cv2.LINE_AA)
+    else:
+        img[:, :] = (56, 20, 6)    # BGR: ディープネイビーブルー
+        cv2.rectangle(img, (4, 4), (LCD_SIZE - 5, LCD_SIZE - 5), (145, 70, 28), 2)
+        cv2.putText(img, "TwiceHope", (26, 112), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.05, (235, 205, 185), 2, cv2.LINE_AA)
+        cv2.rectangle(img, (54, 152), (186, 196), (82, 32, 10), -1)
+        cv2.rectangle(img, (54, 152), (186, 196), (215, 130, 65), 2)
+        cv2.putText(img, "B L U E", (72, 182), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75, (245, 175, 110), 2, cv2.LINE_AA)
+    return img
+
+
+def _load_blue_lcd_asset(phase: str) -> tuple[np.ndarray, bytes]:
+    """blue_on.png / blue_off.png を読み込み240x240画像とPNGバイト列をキャッシュする。"""
+    if phase not in ("on", "off"):
+        raise ValueError(f"Invalid blue phase: {phase}")
+    path = BLUE_ON_IMAGE_PATH if phase == "on" else BLUE_OFF_IMAGE_PATH
+    mtime_ns: Optional[int] = None
+    try:
+        if path.is_file():
+            mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    cached = _BLUE_IMAGE_CACHE.get(phase)
+    if cached is not None and cached[0] == path and cached[1] == mtime_ns:
+        return cached[2], cached[3]
+    image: Optional[np.ndarray] = None
+    if mtime_ns is not None:
+        try:
+            raw = np.fromfile(str(path), dtype=np.uint8)
+            decoded = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if decoded is not None:
+                image = (
+                    decoded
+                    if decoded.shape[:2] == (LCD_SIZE, LCD_SIZE)
+                    else cv2.resize(decoded, (LCD_SIZE, LCD_SIZE), interpolation=cv2.INTER_AREA)
+                )
+        except Exception as exc:
+            print(f"[BLUE LCD] {path} 読み込み失敗、フォールバック画像を使用: {exc}")
+    if image is None:
+        print(f"[BLUE LCD] {path} が未配置のため内蔵の青{phase.upper()}画面を使用")
+        image = _build_fallback_blue_lcd(phase)
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise RuntimeError(f"BLUE ({phase}) PNGエンコード失敗")
+    png_bytes = encoded.tobytes()
+    _BLUE_IMAGE_CACHE[phase] = (path, mtime_ns, image, png_bytes)
+    return image, png_bytes
+
+
+def render_blue_lcd(phase: Optional[str] = None) -> np.ndarray:
+    """青タイル確定時の点滅フレーム (blue_on.png / blue_off.png) を240x240で返す。"""
+    target_phase = get_blue_display_phase() if phase is None else phase
+    image, _ = _load_blue_lcd_asset(target_phase)
+    return image.copy()
+
+
+def publish_blue_lcd(phase: str) -> bytes:
+    """青タイル点滅フレームを即座にLCDミラーPNGへ原子的に書き込む。"""
+    set_blue_display_phase(phase)
+    BLUE_DISPLAY_ACTIVE.set()
+    _, png_bytes = _load_blue_lcd_asset(phase)
+    save_display_mirror(png_bytes)
+    return png_bytes
+
+
+def execute_blue_tile_hold(
+    *,
+    tracker: BlueTileTracker,
+    tile: tuple[int, int],
+    heading: str,
+    motors: Optional[Motors],
+    view: SharedView,
+    stopping: threading.Event,
+    reset_requested: Optional[threading.Event] = None,
+    lcd_mode: str = "map",
+    hold_seconds: float = BLUE_STOP_DURATION_SECONDS,
+    blink_interval: float = BLUE_BLINK_INTERVAL_SECONDS,
+) -> bool:
+    """青タイル中央確定時に5秒間停止し、0.5秒周期でblue_on.png/blue_off.pngを交互表示する。
+
+    停止途中に非常停止(reset_requested)や終了(stopping)が入った場合は直ちに中断する。
+    5秒完了後は通常画面へ復帰してTrueを返す。
+    """
+    if motors is not None:
+        motors.stop(force=True)
+    steps = max(1, int(round(hold_seconds / blink_interval)))
+    started = time.monotonic()
+    completed = False
+    try:
+        for idx in range(steps):
+            if stopping.is_set() or (reset_requested is not None and reset_requested.is_set()):
+                tracker.record_display_step(
+                    tile=tile,
+                    heading=heading,
+                    display_event="BLUE_BLINK_INTERRUPTED",
+                    stop_reason="INTERRUPTED_BY_STOP_OR_RESET",
+                    motor_state="STOPPED",
+                )
+                return False
+            if motors is not None:
+                motors.stop(force=True)
+            phase = "on" if (idx % 2 == 0) else "off"
+            cycle_no = (idx // 2) + 1
+            try:
+                publish_blue_lcd(phase)
+            except (OSError, RuntimeError, cv2.error) as exc:
+                print(f"[BLUE LCD] 表示更新失敗: {exc}")
+            tracker.record_display_step(
+                tile=tile,
+                heading=heading,
+                display_event=f"LCD_BLUE_{phase.upper()}_{cycle_no}",
+                stop_reason=f"BLUE_HOLD_{idx * blink_interval:.1f}_{(idx + 1) * blink_interval:.1f}S",
+                motor_state="STOPPED_BLUE_HOLD",
+            )
+            step_deadline = started + (idx + 1) * blink_interval
+            while True:
+                if stopping.is_set() or (reset_requested is not None and reset_requested.is_set()):
+                    tracker.record_display_step(
+                        tile=tile,
+                        heading=heading,
+                        display_event="BLUE_BLINK_INTERRUPTED",
+                        stop_reason="INTERRUPTED_BY_STOP_OR_RESET",
+                        motor_state="STOPPED",
+                    )
+                    return False
+                remaining = step_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                stopping.wait(min(0.025, remaining))
+        completed = True
+        return True
+    finally:
+        BLUE_DISPLAY_ACTIVE.clear()
+        with tile_map.lock:
+            tile_map.revision += 1
+        if completed and lcd_mode != "off" and not stopping.is_set():
+            try:
+                restored = render_lcd_content(view, lcd_mode if lcd_mode != "cycle" else "map", 0.0)
+                ok, encoded = cv2.imencode(".png", restored)
+                if ok:
+                    save_display_mirror(encoded.tobytes())
+            except Exception as exc:
+                print(f"[BLUE LCD] 通常画面復帰時のミラー保存エラー: {exc}")
+        if completed:
+            tracker.record_display_step(
+                tile=tile,
+                heading=heading,
+                display_event="LCD_BLUE_RESTORED_RESUME",
+                stop_reason="BLUE_HOLD_5S_COMPLETED",
+                motor_state="RESUMED",
+            )
+        tracker.clear_after_hold()
 
 
 def render_goal_lcd() -> np.ndarray:
@@ -1921,9 +3465,8 @@ def render_lcd_tile_map(snapshot: dict, size: int = LCD_SIZE) -> np.ndarray:
     img = np.full((size, size, 3), (43, 37, 32), dtype=np.uint8)
     pose = snapshot["pose"]
     tiles = snapshot["tiles"]
-    pending = snapshot.get("pending_camera_colors", [])
-    xs = [0, pose["x"]] + [t["x"] for t in tiles + pending]
-    ys = [0, pose["y"]] + [t["y"] for t in tiles + pending]
+    xs = [0, pose["x"]] + [t["x"] for t in tiles]
+    ys = [0, pose["y"]] + [t["y"] for t in tiles]
     min_x, max_x = min(xs) - 1, max(xs) + 1
     min_y, max_y = min(ys) - 1, max(ys) + 1
     cell = min((size - 10) / (max_x - min_x + 1),
@@ -1941,12 +3484,6 @@ def render_lcd_tile_map(snapshot: dict, size: int = LCD_SIZE) -> np.ndarray:
                 round(origin_y + (max_y - ty) * cell))
 
     colors = [(67, 57, 49), (5, 5, 5), (204, 196, 191), (168, 91, 32)]
-    for observation in pending:
-        tx, ty = observation["x"], observation["y"]
-        camera_color = COLOR_BGR.get(next(iter(observation.get("camera_colors", ())), None))
-        if camera_color is not None and min_x <= tx <= max_x and min_y <= ty <= max_y:
-            x, y = pos(tx, ty)
-            cv2.rectangle(img, (x, y), (round(x + cell), round(y + cell)), camera_color, -1)
     for tile in tiles:
         tx, ty = tile["x"], tile["y"]
         if not (min_x <= tx <= max_x and min_y <= ty <= max_y):
@@ -1954,7 +3491,8 @@ def render_lcd_tile_map(snapshot: dict, size: int = LCD_SIZE) -> np.ndarray:
         x, y = pos(tx, ty)
         right, bottom = round(x + cell), round(y + cell)
         camera_color = COLOR_BGR.get(next(iter(tile.get("camera_colors", ())), None))
-        cv2.rectangle(img, (x, y), (right, bottom), camera_color or colors[tile["A"]], -1)
+        fill_color = colors[3] if tile.get("A") == 3 or tile.get("blue_tile") else (camera_color or colors[tile["A"]])
+        cv2.rectangle(img, (x, y), (right, bottom), fill_color, -1)
         border = (90, 90, 255) if tile["D"] else (124, 112, 102)
         cv2.rectangle(img, (x, y), (right, bottom), border, 1)
         edges = {"N": ((x, y), (right, y)),
@@ -1975,7 +3513,7 @@ def render_lcd_tile_map(snapshot: dict, size: int = LCD_SIZE) -> np.ndarray:
             elif tile[direction]:
                 cv2.line(img, a, b, (255, 255, 255), max(1, round(cell / 18)))
         if cell >= 28:
-            ink = (17, 17, 17) if camera_color or tile["A"] == 2 else (238, 238, 238)
+            ink = (17, 17, 17) if tile["A"] == 2 else (238, 238, 238)
             cv2.putText(img, f'{tx},{ty}', (x + 2, y + 11), LCD_TEXT, 0.27, ink, 1)
     x, y = pos(pose["x"], pose["y"])
     center = (round(x + cell / 2), round(y + cell / 2))
@@ -2003,6 +3541,8 @@ def _lcd_view_snapshot(view: SharedView):
 
 def render_lcd_content(view: SharedView, mode: str, elapsed: float) -> np.ndarray:
     """LCDに表示するフレーム。Webで公開するのと同じ画像と地図データを使用。"""
+    if BLUE_DISPLAY_ACTIVE.is_set():
+        return render_blue_lcd()
     if GOAL_DISPLAY_ACTIVE.is_set():
         return render_goal_lcd()
     frame, turns, error, message, revision = _lcd_view_snapshot(view)
@@ -2057,6 +3597,8 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
     last_payload: Optional[bytes] = None
     last_saved = 0.0
     unavailable = False
+    map_image_key = None
+    map_png = None
     while not stopping.is_set():
         began = time.monotonic()
         target_mode = mode
@@ -2066,11 +3608,19 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
             ]
         try:
             # Webの /stream と /map.json で使っているデータを同一ソースから合成
-            lcd = render_lcd_content(view, target_mode, began - started)
-            ok, encoded = cv2.imencode(".png", lcd)
-            if not ok:
-                raise RuntimeError("LCDプレビューPNGのエンコードに失敗しました")
-            payload = encoded.tobytes()
+            image_key = ((id(tile_map), tile_map.revision)
+                         if target_mode == "map" and not GOAL_DISPLAY_ACTIVE.is_set()
+                         and not BLUE_DISPLAY_ACTIVE.is_set() else None)
+            if image_key is not None and image_key == map_image_key:
+                payload = map_png
+            else:
+                lcd = render_lcd_content(view, target_mode, began - started)
+                ok, encoded = cv2.imencode(".png", lcd)
+                if not ok:
+                    raise RuntimeError("LCDプレビューPNGのエンコードに失敗しました")
+                payload = encoded.tobytes()
+                if image_key is not None:
+                    map_image_key, map_png = image_key, payload
             # 静止画でも更新時刻を進め、LCD側の有効期限切れを防ぐ。
             if payload != last_payload or began - last_saved >= 1.0:
                 save_display_mirror(payload)
@@ -2089,59 +3639,198 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
         stopping.wait(max(0.0, 1 / fps - (time.monotonic() - began)))
 
 
-def start_web(view: SharedView, port: int, color_camera: Optional[ColorCamera] = None) -> uvicorn.Server:
+def start_web(view: SharedView, port: int, color_camera: Optional[ColorCamera] = None,
+              blue_tracker: Optional[BlueTileTracker] = None,
+              red_tracker: Optional[RedForwardExtension] = None,
+              wall_log: Optional[WallObservationLog] = None) -> uvicorn.Server:
     app = FastAPI()
+    map_json_key = None
+    map_json = None
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
         return """<!doctype html><meta name=viewport content='width=device-width'>
 <style>
 html,body{margin:0;width:100%;min-height:100%;background:#111;color:#eee;text-align:center;font-family:sans-serif}
-h3{height:5vh;line-height:5vh;margin:0;font-size:clamp(18px,2.2vw,30px)}
-main{display:grid;grid-template-columns:2fr 1fr;gap:12px;padding:12px}
+h1,h2{margin:0;font-size:clamp(18px,2.2vw,30px)}
+h1{padding:8px 12px 0}
+.save-settings{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 12px 0}
+#save-path,#save-status{margin:0}
+#save-status:not(:empty){padding:4px 12px 0}
+.overview{height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr)}
+.overview-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr);gap:8px;padding:8px}
+.overview-grid aside{display:grid;grid-template-rows:repeat(2,minmax(0,1fr));min-width:0;min-height:0;gap:8px}
 section{min-width:0;border:1px solid #555;border-radius:8px;padding:8px}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.overview-grid section{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}
+.overview-grid aside section{grid-template-rows:auto minmax(0,1fr) auto}
+.overview-grid header{min-height:2.35rem;gap:4px;margin-bottom:4px}
+button{font:inherit;padding:.45em .7em;border:1px solid #687887;border-radius:5px;background:#29343e;color:#fff;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
 img{display:block;width:100%;height:auto;object-fit:contain;margin:0 auto}
 [hidden]{display:none!important}
-canvas{width:100%;height:65vh;background:#20252b}
-pre{white-space:pre-wrap;text-align:left;font-size:12px}
-.turn{grid-column:1/-1}.turn-images{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.turn-images figure{margin:0}.turn-images img{aspect-ratio:1;object-fit:contain}
-@media(max-width:900px){main{grid-template-columns:1fr}}
+.lidar-view,.camera-view,canvas{display:block;width:100%;height:100%;min-height:0;background:#20252b}
+.lidar-view img,.camera-view img{height:100%}
+.panel-info{min-width:0;height:2lh;margin-top:4px;font-size:.85rem;line-height:1.35}
+.panel-info p{margin:0}
+.map-info #pose{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.map-info{height:auto}
+#color-state{max-height:100%;overflow:auto;overflow-wrap:anywhere}
+.turn{margin:0 8px 8px}.turn-images{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.turn-images figure{margin:0;min-width:0}.turn-frame{background:#20252b;aspect-ratio:1}
+.turn-frame img{height:100%}
+@media(max-width:640px){
+ .overview-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(0,2fr)}
+ .overview-grid section{padding:5px}.overview-grid header{min-height:1.8rem}
+ .overview-grid button,.save-settings,.panel-info{font-size:.75rem}
+}
 </style>
-<h3>MS200 LiDAR + Tile Map</h3><main>
-<section><h3>LiDAR</h3><img src='/stream' onerror="this.src='/stream?t='+Date.now()"></section>
-<section><h3>Map</h3><canvas id='map'></canvas><p id='pose'></p>
-<p>北↑・東→ / 点線:未確認 / ○と矢印:現在地・進行方向</p><pre id='tile'></pre></section>
-<section id='color-panel' hidden><h3>USBカメラ</h3><p id='color-state'></p>
-<img id='color-image' alt='USBカメラの色検出映像' hidden style='max-width:640px'></section>
-<section class='turn'><h3>旋回のHough直線比較</h3><p id='turn-error'>旋回待機中</p>
-<div class='turn-images'><figure><figcaption>旋回前</figcaption><img id='turn-before' src='/turn/before.jpg'></figure>
-<figure><figcaption>旋回後の想定</figcaption><img id='turn-expected' src='/turn/expected.jpg'></figure>
-<figure><figcaption>旋回後の実測</figcaption><img id='turn-after' src='/turn/after.jpg'></figure></div></section></main>
+<main>
+<div class='overview'>
+<div>
+<h1>MS200 LiDAR + Tile Map</h1>
+<div class='save-settings'>
+<button type='button' id='choose-save-folder' hidden>保存フォルダーを選ぶ</button>
+<button type='button' id='reset-save-folder' hidden>ブラウザの保存先に戻す</button>
+<form action='http://127.0.0.1:18765/save' method='post' target='_blank'>
+<button type='submit'>LiDAR走行ログを保存</button>
+</form>
+<button type='button' data-save='wall-lidar'>ログをブラウザでダウンロード</button>
+<p id='save-path'>保存先：ブラウザのダウンロード設定</p>
+</div>
+<p id='save-status' role='status'></p>
+</div>
+<div class='overview-grid'>
+<section><header><h2>LiDAR</h2><button type='button' data-save='lidar'>LiDAR 6表示を保存</button></header>
+<div class='lidar-view'><img src='/stream' alt='LiDARの6段階処理' onerror="this.src='/stream?t='+Date.now()"></div></section>
+<aside>
+<section><header><h2>Map</h2></header><canvas id='map'></canvas>
+<div class='panel-info map-info'><p id='pose'></p></div></section>
+<section><header><h2>USBカメラ</h2><button type='button' data-save='camera' disabled>カメラ映像を保存</button></header>
+<div class='camera-view'><img id='color-image' alt='USBカメラの色検出映像' hidden></div>
+<div class='panel-info'><p id='color-state'>カメラ映像を待機中</p></div></section>
+</aside>
+</div>
+</div>
+<section class='turn'><header><h2>旋回のHough直線比較</h2>
+<button type='button' data-save='turn' disabled>旋回の3表示を保存</button></header><p id='turn-error'>旋回待機中</p>
+<div class='turn-images'><figure><figcaption>旋回前</figcaption><div class='turn-frame'><img id='turn-before' alt='旋回前' hidden></div></figure>
+<figure><figcaption>旋回後の想定</figcaption><div class='turn-frame'><img id='turn-expected' alt='旋回後の想定' hidden></div></figure>
+<figure><figcaption>旋回後の実測</figcaption><div class='turn-frame'><img id='turn-after' alt='旋回後の実測' hidden></div></figure></div></section></main>
 <script>
+const saveCamera=document.querySelector('[data-save=camera]');
+const saveTurn=document.querySelector('[data-save=turn]');
+const chooseSaveFolder=document.getElementById('choose-save-folder');
+const resetSaveFolder=document.getElementById('reset-save-folder');
+const savePath=document.getElementById('save-path');
+const saveStatus=document.getElementById('save-status');
+const downloadPath='保存先：ブラウザのダウンロード設定';
+let saveFolder=null;
+chooseSaveFolder.hidden=!window.isSecureContext||typeof window.showDirectoryPicker!=='function';
+if(chooseSaveFolder.hidden){
+ savePath.textContent=downloadPath+'（保存先の変更はブラウザの設定から）';
+}
+chooseSaveFolder.addEventListener('click',async()=>{
+ try{
+  saveFolder=await window.showDirectoryPicker({mode:'readwrite',id:'ms200-images'});
+  savePath.textContent='保存先：'+saveFolder.name;
+  saveStatus.textContent='';
+  resetSaveFolder.hidden=false;
+ }catch(error){
+  if(error.name!=='AbortError')saveStatus.textContent='保存フォルダーを開けませんでした。';
+ }
+});
+resetSaveFolder.addEventListener('click',()=>{
+ saveFolder=null;
+ savePath.textContent=downloadPath;
+ saveStatus.textContent='';
+ resetSaveFolder.hidden=true;
+});
+for(const button of document.querySelectorAll('[data-save]')){
+ button.addEventListener('click',async()=>{
+  const name=button.dataset.save;
+  const isLog=name==='wall-lidar';
+  const extension=isLog?'.jsonl':'.jpg';
+  const url='/download/'+name+extension;
+  const folder=saveFolder;
+  if(!folder&&!isLog){
+   const link=document.createElement('a');
+   link.href=url;
+   link.download='';
+   document.body.append(link);
+   link.click();
+   link.remove();
+   return;
+  }
+  try{
+   const response=await fetch(url,{cache:'no-store'});
+   if(!response.ok)throw new Error(response.status===404?'保存できるデータがまだありません。':'データを取得できませんでした。');
+   const data=await response.blob();
+   const stamp=new Date().toISOString().replace(/[:.]/g,'-');
+   const filename=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]
+    ||'ms200-'+name+'-'+stamp+extension;
+   if(folder){
+    const file=await folder.getFileHandle(filename,{create:true});
+    const writable=await file.createWritable();
+    try{
+     await writable.write(data);
+     await writable.close();
+    }catch(error){
+     await writable.abort().catch(()=>{});
+     throw error;
+    }
+    saveStatus.textContent=folder.name+' に保存しました。 '+filename;
+   }else{
+    const address=URL.createObjectURL(data);
+    const link=document.createElement('a');
+    link.href=address;
+    link.download=filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(()=>URL.revokeObjectURL(address),30000);
+    saveStatus.textContent='ダウンロードを開始しました。 '+filename;
+   }
+   const dropped=Number(response.headers.get('X-Wall-Log-Dropped')||0);
+   if(dropped>0)saveStatus.textContent+=' 記録上限により先頭 '+dropped+' 件は含まれません。';
+  }catch(error){
+   saveStatus.textContent='保存できませんでした。 '+(error.message||'保存フォルダーを選び直してください。');
+  }
+ });
+}
 let turnRevision=-1;
-const colorLabels={red:'赤',yellow:'黄',green:'緑'};
-const cameraTileColors={red:'#f44',yellow:'#ff0',green:'#4f4'};
+let mapRevision=null;
+const colorLabels={silver:'銀',blue:'青',red:'赤',black:'黒',danger:'危険ゾーン'};
+const cameraTileColors={silver:'#bfc4cc',blue:'#205ba8',red:'#e62d23',black:'#161616',danger:'#fab6ab'};
 let colorRevision=-1;
 async function drawColors(){
  try{
  const state=await(await fetch('/color/state',{cache:'no-store'})).json();
- if(!state)return;
- document.getElementById('color-panel').hidden=false;
- document.getElementById('color-state').textContent=state.message+(state.colors.length?' / '+state.colors.map(c=>colorLabels[c]).join('・'):'');
+ if(!state){
+  document.getElementById('color-state').textContent='カメラは無効です';
+  return;
+ }
+ const b=state.blue;
+ const bInfo=b?` [青 連続:${b.blue_streak_mm.toFixed(0)}/50mm 候補:${b.blue_candidate||'なし'} 確定:${b.blue_confirmed?'ON':'OFF'} ${b.display_event}]`:'';
+ const r=state.red;
+ const rInfo=r?` [赤 連続:${r.red_streak_mm.toFixed(0)}/${r.candidate_distance_mm.toFixed(0)}mm 延長:${r.extension_applied?'適用済':'未適用'}]`:'';
+ document.getElementById('color-state').textContent=state.message+(state.colors.length?' / '+state.colors.map(c=>colorLabels[c]).join('・'):'')+bInfo+rInfo;
  const image=document.getElementById('color-image');
  image.hidden=!state.has_image;
+ saveCamera.disabled=!state.has_image;
  if(state.has_image&&state.revision!==colorRevision){
   image.src='/color.jpg?r='+state.revision;
   colorRevision=state.revision;
  }
- }catch(e){}
+ }catch(e){saveCamera.disabled=true;}
  setTimeout(drawColors,250);
 }drawColors();
 async function drawMap(){
  try{
  const data=await(await fetch('/map.json',{cache:'no-store'})).json();
  const c=document.getElementById('map'),g=c.getContext('2d');
+ const width=Math.round(c.clientWidth*devicePixelRatio),height=Math.round(c.clientHeight*devicePixelRatio);
+ if(data.revision!==mapRevision||c.width!==width||c.height!==height){
  c.width=Math.round(c.clientWidth*devicePixelRatio);c.height=Math.round(c.clientHeight*devicePixelRatio);
  const p=data.pose,tiles=data.tiles;
  const pending=data.pending_camera_colors||[],colorTiles=[...tiles,...pending];
@@ -2166,8 +3855,9 @@ async function drawMap(){
    g.setLineDash(t.known[d]?[]:[3,5]);g.strokeStyle=t.known[d]?'#fff':'#78828e';g.lineWidth=t.known[d]?4:1;
    const a=edges[d];g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(a[2],a[3]);g.stroke();
   }
-  g.setLineDash([]);g.fillStyle=(color||t.A===2)?'#111':'#eee';g.font=`${Math.max(8,s*.14)}px sans-serif`;
+  g.setLineDash([]);g.fillStyle=(['silver','danger'].includes(t.camera_colors?.[0])||t.A===2)?'#111':'#eee';g.font=`${Math.max(8,s*.14)}px sans-serif`;
   g.fillText(`${t.x},${t.y}`,x+s*.1,y+s*.3);g.fillText(`B${t.B} C${t.C}`,x+s*.1,y+s*.75);
+  if(t.silver_tile){g.textAlign='right';g.fillText('CP',x+s*.9,y+s*.3);g.textAlign='left';}
  }
  const [x,y]=pos(p.x,p.y);g.setLineDash([]);g.strokeStyle='#4de2ff';g.lineWidth=3;
  const cx=x+s/2,cy=y+s/2,r=s*.27;
@@ -2178,11 +3868,19 @@ async function drawMap(){
  g.beginPath();g.moveTo(cx-v[0]*r*.55,cy-v[1]*r*.55);g.lineTo(tipX,tipY);
  g.moveTo(tipX-v[0]*r*.4-v[1]*r*.3,tipY-v[1]*r*.4+v[0]*r*.3);
  g.lineTo(tipX,tipY);g.lineTo(tipX-v[0]*r*.4+v[1]*r*.3,tipY-v[1]*r*.4-v[0]*r*.3);g.stroke();
- document.getElementById('pose').textContent=`(${p.x},${p.y}) ${p.heading} / ${p.angle_deg.toFixed(1)}° / ${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
- const t=tiles.find(t=>t.x===p.x&&t.y===p.y);document.getElementById('tile').textContent=t?JSON.stringify(t,null,2):'前進終了後に保存';
+ const status=p.heading_status==='CHECKPOINT_RETRY'?'車体を矢印に合わせて赤で再開':`${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
+ document.getElementById('pose').textContent=`(${p.x},${p.y}) ${p.heading} / ${p.angle_deg.toFixed(1)}° / ${status}`;
+ mapRevision=data.revision;
+ }
  const turn=await(await fetch('/turn/state',{cache:'no-store'})).json();
  if(turn.revision!==turnRevision){
-  for(const key of ['before','expected','after'])document.getElementById('turn-'+key).src='/turn/'+key+'.jpg?r='+turn.revision;
+  const keys=['before','expected','after'];
+  for(const key of keys){
+   const image=document.getElementById('turn-'+key);
+   image.hidden=!turn.images.includes(key);
+   if(!image.hidden)image.src='/turn/'+key+'.jpg?r='+turn.revision;
+  }
+  saveTurn.disabled=!keys.every(key=>turn.images.includes(key));
   turnRevision=turn.revision;
  }
  document.getElementById('turn-error').textContent=turn.message+' / '+(turn.error_deg===null?'角度差: 未判定':`角度差: ${turn.error_deg.toFixed(1)}°`);
@@ -2193,12 +3891,34 @@ async function drawMap(){
 
     @app.get("/map.json")
     async def map_snapshot():
-        return Response(content=json.dumps(tile_map.snapshot()), media_type="application/json",
+        nonlocal map_json_key, map_json
+        with tile_map.lock:
+            key = (id(tile_map), tile_map.revision)
+            if key != map_json_key:
+                map_json = json.dumps(tile_map.snapshot())
+                map_json_key = key
+            payload = map_json
+        return Response(content=payload, media_type="application/json",
                         headers={"Cache-Control": "no-store"})
 
     @app.get("/color/state")
     async def color_state():
-        return Response(content=json.dumps(color_camera.snapshot() if color_camera else None),
+        payload = color_camera.snapshot() if color_camera else None
+        if payload is not None and blue_tracker is not None:
+            payload["blue"] = blue_tracker.snapshot()
+        if payload is not None and red_tracker is not None:
+            payload["red"] = red_tracker.snapshot()
+        return Response(content=json.dumps(payload),
+                        media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.get("/blue/state")
+    async def blue_state():
+        payload = blue_tracker.snapshot() if blue_tracker is not None else None
+        if payload is not None and color_camera is not None:
+            cam = color_camera.snapshot()
+            payload["camera_blue_coverage_ratio"] = cam.get("blue_coverage_ratio", 0.0)
+            payload["camera_blue_active"] = cam.get("blue_active", False)
+        return Response(content=json.dumps(payload),
                         media_type="application/json", headers={"Cache-Control": "no-store"})
 
     @app.get("/color.jpg")
@@ -2235,6 +3955,45 @@ async function drawMap(){
     async def snapshot():
         frame = view.get()
         return Response(content=frame or b"", media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/download/wall-lidar.jsonl")
+    def download_wall_log():
+        headers = {"Cache-Control": "no-store"}
+        if wall_log is None:
+            return Response(status_code=404, headers=headers)
+        lines, dropped = wall_log.snapshot()
+        if not lines:
+            return Response(status_code=404, headers=headers)
+        filename = f"{Path(wall_log.filename).stem}-{time.time_ns()}.jsonl"
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        headers["X-Wall-Log-Dropped"] = str(dropped)
+        return StreamingResponse(iter(lines), media_type="application/x-ndjson", headers=headers)
+
+    @app.get("/download/{name}.jpg")
+    def download_image(name: str):
+        headers = {"Cache-Control": "no-store"}
+        frame = None
+        if name == "lidar":
+            frame = view.get()
+        elif name == "camera" and color_camera is not None:
+            with color_camera.lock:
+                frame = color_camera.frame
+        elif name == "turn":
+            with view.lock:
+                frames = tuple(view.turn_frames.get(key) for key in ("before", "expected", "after"))
+            if all(frames):
+                images = [cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                          for data in frames]
+                if all(image is not None for image in images):
+                    ok, encoded = cv2.imencode(".jpg", cv2.hconcat(images),
+                                               [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    if ok:
+                        frame = encoded.tobytes()
+        if not frame:
+            return Response(status_code=404, headers=headers)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        headers["Content-Disposition"] = f'attachment; filename="ms200-{name}-{stamp}.jpg"'
+        return Response(content=frame, media_type="image/jpeg", headers=headers)
 
     def frames():
         previous = None
@@ -2351,7 +4110,7 @@ def render(
         right_clearance,
         left_ahead,
         right_ahead,
-    ) = process_and_render(scan, travelled_mm, command)
+    ) = process_and_render(scan, travelled_mm, command, render_images=view.image_output_enabled)
     view.update(frame)
     return (
         front_clearance,
@@ -2501,6 +4260,7 @@ def turn_in_place(
                     travelled_mm,
                     f"{command} "
                     f"ENC={encoder_angle:.0f} LIDAR={lidar_text}",
+                    render_images=view.image_output_enabled,
                 )
                 view.update(frame)
                 last_render = now
@@ -2774,17 +4534,21 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
                            expected_rotation: float, power: int,
                            counts_per_90: float = TURN_90_ENCODER_COUNTS * TURN_90_SCALE,
                            timeout_seconds: float = TURN_TIMEOUT_SECONDS,
-                           stop_command_mm: float = STOP_COMMAND_CLEARANCE_MM) -> bool:
+                           stop_command_mm: float = STOP_COMMAND_CLEARANCE_MM, *,
+                           verify_uturn: bool = False) -> bool:
     """旋回後に新鮮なHough点群を複数回照合し、必要なら少しずつ再補正。
 
     角度の2回測定が食い違う場合には誤旋回を防ぐため補正しない。
-    Hough不足そのものでは探索を中止せず、エンコーダ旋回結果を採用する。
+    Uターンでは予測との照合が成立し、許容角に入るまで前進を許可しない。
     """
     motors.stop(force=True)
     if stopping.is_set():
         return False
     target_heading = float(tile_map.heading * 90)
-    for attempt in range(TURN_ALIGN_MAX_PASSES):
+    max_passes = UTURN_ALIGN_MAX_PASSES if verify_uturn else TURN_ALIGN_MAX_PASSES
+    search = UTURN_HOUGH_SEARCH_DEG if verify_uturn else 24
+    trusted_error = UTURN_MAX_TRUSTED_ERROR_DEG if verify_uturn else TURN_ALIGN_MAX_TRUSTED_ERROR_DEG
+    for attempt in range(max_passes + int(verify_uturn)):
         if stopping.is_set():
             return False
         samples = []
@@ -2801,9 +4565,10 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
             front, _ = front_wall_measurement(measured.lines, stop_command_mm)
             if front is not None and front <= stop_command_mm:
                 near_wall = True
-                break
+                if not verify_uturn:
+                    break
             detail = {}
-            error = small_rotation_angle(expected, measured, search_degrees=24,
+            error = small_rotation_angle(expected, measured, search_degrees=search,
                                          diagnostics=detail)
             diagnostics.append(detail)
             # 候補があっても一致率・平均残差が悪い画像では角度を採用しない。
@@ -2811,10 +4576,14 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
                              detail.get("score_mm", 0.0) <= 12.0)
             if error is not None and confidence_ok:
                 samples.append(float(error))
-        if near_wall:
+        if near_wall and not verify_uturn:
             view.set_turn_message("旋回後: 正面障害物が近いため追加旋回を省略")
             return True
         if len(samples) != 2:
+            if verify_uturn:
+                print(f"[UTURN CHECK] Hough照合不足: {diagnostics}")
+                view.set_turn_message("Uターン待機: 予測と実測の照合が不十分")
+                return False
             with tile_map.lock:
                 tile_map.heading_status = "ENCODER_ONLY_HOUGH_UNAVAILABLE"
                 tile_map.heading_confirmation = {
@@ -2827,13 +4596,25 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
             return not stopping.is_set()
         if abs(samples[0] - samples[1]) > TURN_ALIGN_MEASUREMENT_SPREAD_DEG:
             print(f"[TURN ALIGN] 測定値不一致、追加旋回を省略: {samples}")
+            if verify_uturn:
+                view.set_turn_message("Uターン待機: LiDARの2回の角度が不一致")
+                return False
             view.set_turn_message("旋回後: LiDAR角度が不安定、補正省略")
             return not stopping.is_set()
         residual = float(np.median(samples))
         print(f"[TURN ALIGN] pass={attempt+1}, residual={residual:+.2f}° samples={samples}")
         with view.lock:
             view.turn_error_deg = residual
-        if abs(residual) <= TURN_ALIGN_TOLERANCE_DEG:
+        if verify_uturn:
+            aligned = (abs(residual) < FORWARD_ALIGN_TRIGGER_DEG if attempt == 0
+                       else abs(residual) <= FORWARD_ALIGN_RESUME_DEG)
+            if aligned:
+                view.set_turn_message(f"Uターン確認: 予測との差 {residual:+.1f}°")
+                return True
+            if near_wall or attempt == max_passes or abs(residual) > trusted_error:
+                view.set_turn_message(f"Uターン待機: 予測との差 {residual:+.1f}°を補正できず")
+                return False
+        elif abs(residual) <= TURN_ALIGN_TOLERANCE_DEG:
             with tile_map.lock:
                 tile_map.heading_status = "HOUGH_VERIFIED"
                 tile_map.heading_angle_deg = target_heading
@@ -2844,7 +4625,7 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
                 tile_map.save()
             view.set_turn_message(f"旋回角度確認: 誤差{residual:+.1f}°")
             return True
-        if abs(residual) > TURN_ALIGN_MAX_TRUSTED_ERROR_DEG:
+        if abs(residual) > trusted_error:
             print(f"[TURN ALIGN] 疑わしい大角度差 {residual:+.1f}° / 補正は行わない")
             view.set_turn_message("角度差が大きすぎて未確定、エンコーダ値を採用")
             return not stopping.is_set()
@@ -2863,6 +4644,30 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
         tile_map.heading_status = "HOUGH_CORRECTION_UNCONFIRMED"
         tile_map.save()
     return not stopping.is_set()
+
+
+def forward_wall_angle(scan: Scan, fallback: Optional[tuple] = None) -> tuple[Optional[float], dict]:
+    """車体付近の側壁で傾きを測り、遠方の側壁測定は補助に使う。"""
+    result = pipeline_for_scan(scan)
+    center = SOURCE_SIZE // 2
+    candidates = []
+    for x1, y1, x2, y2 in result.lines + result.recovered_side_lines:
+        dx, dy = x2 - x1, y2 - y1
+        if abs(dy) < HOUGH_MIN_LINE_LENGTH:
+            continue
+        angle = math.degrees(math.atan(-dx / dy))
+        if abs(angle) > 40.0 or not min(y1, y2) <= center <= max(y1, y2):
+            continue
+        x_at_center = x1 + dx * (center - y1) / dy
+        distance = abs(x_at_center - center) * REAL_SIZE_MM / SOURCE_SIZE
+        if ROBOT_RADIUS_MM + 20.0 <= distance <= RUN_DISTANCE_MM:
+            candidates.append((distance, angle))
+    if candidates:
+        nearest, angle = min(candidates)
+        agreeing = [value for distance, value in candidates
+                    if distance <= nearest + 60.0 and abs(value-angle) <= 5.0]
+        return float(np.median(agreeing)), {"source": "LOCAL_SIDE_HOUGH", "count": len(agreeing)}
+    return fallback if fallback is not None else measure_sidewall_parallel_unlimited(scan)
 
 
 def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], dict]:
@@ -2893,6 +4698,7 @@ def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], di
             diagnostics["sides"][side_name] = "no_points"
             continue
         best = None
+        fitted_groups: set[bytes] = set()
         # 水平な前壁や離れた点の偶然の組合せを側壁と誤認しないよう、
         # 壁方向±30度、200mm以上の縦方向スパン、7点以上の支持を要求する。
         for _ in range(min(190, max(90, 3 * len(side)))):
@@ -2918,6 +4724,10 @@ def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], di
             span = float(np.ptp(inliers[:,1]))
             if span < TILE_PARALLEL_MIN_SPAN_MM:
                 continue
+            group = inside.tobytes()
+            if group in fitted_groups:
+                continue
+            fitted_groups.add(group)
             # 必ず元の生点群に回帰。近い側壁をやや優先するが、最低7点が必要。
             fitted = np.polyfit(inliers[:,1], inliers[:,0], 1)
             slope_refined, intercept_refined = map(float, fitted)
@@ -3056,21 +4866,23 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
     LiDAR通信異常・モーター回転不能の場合は既存の安全停止を維持する。
     """
     label = f"{phase} ALIGN"
-    tolerance_deg = (TURN_PARALLEL_TOLERANCE_DEG if phase == "TURN"
-                     else TILE_PARALLEL_TOLERANCE_DEG)
-    max_measured_deg = (TURN_PARALLEL_MAX_MEASURED_DEG if phase == "TURN"
-                        else TILE_PARALLEL_MAX_MEASURED_DEG)
+    forward_pause = phase == "FORWARD"
+    tolerance_deg = {"TURN": TURN_PARALLEL_TOLERANCE_DEG,
+                     "FORWARD": FORWARD_ALIGN_RESUME_DEG}.get(phase, TILE_PARALLEL_TOLERANCE_DEG)
+    max_measured_deg = {"TURN": TURN_PARALLEL_MAX_MEASURED_DEG,
+                        "FORWARD": 40.0}.get(phase, TILE_PARALLEL_MAX_MEASURED_DEG)
     motors.stop(force=True)
-    for attempt in range(TILE_PARALLEL_RETRIES):
+    for attempt in range(TILE_PARALLEL_RETRIES + int(forward_pause)):
         if stopping.is_set():
             return False
         # 停止後の車体振動を待ち、旋回後は古いLiDAR点群が消えるのを待つ。
-        stopping.wait(POINT_LIFETIME_SECONDS + 0.08)
+        stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.08))
         if stopping.is_set():
             return False
         angles = []
         last_diagnostic = {}
-        for _ in range(2):
+        front_close = False
+        for sample_index in range(2):
             if stopping.is_set():
                 return False
             scan = lidar.snapshot()
@@ -3082,17 +4894,24 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
             close_front = (np.abs(bearing) <= 18.0) & (scan.points[:,1] > 0) & (
                 scan.points[:,1] <= ROBOT_RADIUS_MM + args.stop_command_cm * 10.0)
             if np.count_nonzero(close_front) >= 3:
-                print(f"[{label}] 正面に近接障害物。安全のため平行補正を省略")
-                view.set_turn_message(f"{label}: 正面近接のため追加補正なし")
-                return True
-            angle, last_diagnostic = measure_sidewall_parallel_unlimited(scan)
+                front_close = True
+                if not forward_pause:
+                    print(f"[{label}] 正面に近接障害物。安全のため平行補正を省略")
+                    view.set_turn_message(f"{label}: 正面近接のため追加補正なし")
+                    return True
+            angle, last_diagnostic = (forward_wall_angle(scan) if forward_pause
+                                      else measure_sidewall_parallel_unlimited(scan))
             if angle is not None:
                 angles.append(angle)
-            stopping.wait(0.10)
-        if len(angles) < 2 or abs(angles[0]-angles[1]) > 4.0:
-            print(f"[{label}] 有効な角度測定が不十分。補正せず続行: {last_diagnostic}")
-            view.set_turn_message(f"{label}: 側壁未確定、補正省略")
-            return True
+            if sample_index == 0:
+                stopping.wait(0.10)
+        if len(angles) < 2 or abs(angles[0] - angles[1]) > FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG:
+            print(f"[{label}] 有効な角度測定が不十分: {last_diagnostic}")
+            if forward_pause and attempt < TILE_PARALLEL_RETRIES:
+                view.set_turn_message(f"{label}: 停止中に側壁を再測定 ({attempt + 1}/{TILE_PARALLEL_RETRIES})")
+                continue
+            view.set_turn_message(f"{label}: 側壁未確定、{'停止継続' if forward_pause else '補正省略'}")
+            return not forward_pause
         measured = float(np.median(angles))
         print(f"[{label}] 全距離LiDAR側壁偏差={measured:+.2f} deg, attempt={attempt+1}")
         if abs(measured) <= tolerance_deg:
@@ -3109,7 +4928,10 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
             return True
         if abs(measured) > max_measured_deg:
             print(f"[{label}] 側壁偏差が大きすぎるため誤検出の可能性。省略: {measured:+.1f}°")
-            return True
+            return not forward_pause
+        if forward_pause and (front_close or attempt == TILE_PARALLEL_RETRIES):
+            view.set_turn_message(f"{label}: {measured:+.1f}°、再開条件を満たせず停止")
+            return False
         correction = float(np.clip(measured, -TILE_PARALLEL_MAX_CORRECTION_DEG,
                                    TILE_PARALLEL_MAX_CORRECTION_DEG))
         # correct_once_by_encoder: 正の残差->右旋回、負->左旋回。
@@ -3156,28 +4978,25 @@ def _edge_key(a: tuple[int, int], b: tuple[int, int]) \
 def _map_edges(m: TileMap, node: tuple[int, int],
                live_open: Optional[set[int]] = None,
                blocked_edges: Optional[set[frozenset]] = None):
-    """確定した開放辺＋現在タイルのみ生LiDARで裏付けた仮開放辺。"""
+    """既知の地図を優先。live_openは未確認辺だけ探索候補へ追加する。"""
     x, y = node
     tile = m.tiles.get(node)
     if tile is None:
         return
     is_current = node == (m.x, m.y)
     for i, d in enumerate(m.DIRECTIONS):
-        # 開放の仮候補は、現在地側の確定した壁を上書きしてはならない。
-        if tile["known"].get(d, False) and tile[d] != 0:
-            continue
-        # スキャンの裏付けを得た現在地のみ「Hough未検出→不明」の辺を補う。
-        from_live = is_current and live_open is not None and i in live_open
-        if not from_live and (not tile["known"][d] or tile[d] != 0):
-            continue
+        from_live = (is_current and live_open is not None and i in live_open
+                     and not tile["known"].get(d, False))
+        if not from_live:
+            if not tile["known"].get(d, False) or tile[d] != 0:
+                continue
         dx, dy = m.DELTAS[d]
         other = (x + dx, y + dy)
-        if blocked_edges and _edge_key(node, other) in blocked_edges:
+        if other in m.black_tiles or (blocked_edges and _edge_key(node, other) in blocked_edges):
             continue
         neighbor = m.tiles.get(other)
         opposite = m.OPPOSITE[d]
-        # 隣接側で壁ありなら、生LiDARに通路らしく見えても通らない。
-        if neighbor is not None and neighbor["known"][opposite] and neighbor[opposite] != 0:
+        if not from_live and neighbor is not None and neighbor["known"].get(opposite, False) and neighbor[opposite] != 0:
             continue
         yield other
 
@@ -3197,7 +5016,8 @@ def _frontier_known_walls(m: TileMap, node: tuple[int, int]) -> int:
     return count
 
 
-def mapped_forward_unvisited_plan(m: TileMap, min_known: int = 2) \
+def mapped_forward_unvisited_plan(m: TileMap, min_known: int = 2,
+                                  blocked_edges: Optional[set[frozenset]] = None) \
         -> Optional[ExplorationPlan]:
     """地図で開放確認済みの未到達の前方は、一時センサー候補より先に確定する。
 
@@ -3214,7 +5034,7 @@ def mapped_forward_unvisited_plan(m: TileMap, min_known: int = 2) \
             return None
         dx, dy = m.STEPS[m.heading]
         target = (m.x + dx, m.y + dy)
-        if target in m.visited or target not in set(_map_edges(m, here)):
+        if target in m.visited or target not in set(_map_edges(m, here, blocked_edges=blocked_edges)):
             return None
         known = _frontier_known_walls(m, target)
         return ExplorationPlan(target, (here, target), known, known < min_known)
@@ -3299,7 +5119,7 @@ def enclosed_exploration_complete(m: TileMap, threshold: int = 8) -> bool:
     with m.lock:
         if len(m.visited) < threshold:
             return False
-        coords = set(m.tiles)
+        coords = set(m.tiles) - m.black_tiles
         if not m.visited.issubset(coords):
             return False
         # 開放済みの辺の先に未到達マスがあれば、まだ探索中。
@@ -3311,7 +5131,7 @@ def enclosed_exploration_complete(m: TileMap, threshold: int = 8) -> bool:
             for direction in m.DIRECTIONS:
                 dx, dy = m.DELTAS[direction]
                 neighbor = (x + dx, y + dy)
-                if neighbor not in coords:
+                if neighbor not in coords and neighbor not in m.black_tiles:
                     if not tile["known"][direction] or tile[direction] != 1:
                         return False
         return True
@@ -3345,6 +5165,18 @@ def heading_toward(start: tuple[int, int], target: tuple[int, int]) -> int:
     return TileMap.STEPS.index(delta)
 
 
+def goal_backtrack_step(m: TileMap, blocked: set[frozenset], allow_reorient: bool):
+    """ゴール経路の1辺だけ選択。必要なら、その場で向き直って前方を再確認する。"""
+    route = shortest_return_path(m, blocked_edges=blocked)
+    if route is not None and len(route) > 1:
+        return route[:2], False
+    if allow_reorient:
+        route = shortest_return_path(m)
+        if route is not None and len(route) > 1 and heading_toward(*route[:2]) != m.heading:
+            return route[:2], True
+    return None, False
+
+
 def distance_to_next_center(m: TileMap, target: tuple[int, int]) -> float:
     """現在の推定位置から次のタイル中心までの必要前進量。"""
     with m.lock:
@@ -3355,15 +5187,52 @@ def distance_to_next_center(m: TileMap, target: tuple[int, int]) -> float:
         return remaining
 
 
+def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
+                       forward_mm: float, timeout: float) -> bool:
+    """実測した前進量だけ、低速で同じ向きのまま後退する。"""
+    deadline = time.monotonic() + timeout
+    remaining = forward_mm
+    try:
+        previous_left, previous_right = motors.encoder_pair()
+        while not stopping.is_set() and time.monotonic() < deadline:
+            if remaining <= 0.0:
+                return True
+            scan = lidar.snapshot()
+            check_lidar(lidar, scan)
+            if raw_corridor_has_obstacle(scan, 180.0, ROBOT_RADIUS_MM + BLACK_RETREAT_REAR_CLEARANCE_MM):
+                print("[BLACK] 後方に障害物。後退を中断")
+                return False
+            motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER)
+            if stopping.wait(CONTROL_INTERVAL_SECONDS):
+                return False
+            left, right = motors.encoder_pair()
+            counts = (abs(signed_encoder_delta(left, previous_left))
+                      + abs(signed_encoder_delta(right, previous_right))) / 2.0
+            remaining -= counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+            previous_left, previous_right = left, right
+        print(f"[BLACK] 後退を中断: 残り{max(0, remaining):.1f}mm")
+        return False
+    finally:
+        motors.stop(force=True)
+
+
 def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
                                stopping: threading.Event, args: argparse.Namespace,
-                               initial_clearance: float) -> Optional[float]:
+                               initial_clearance: float,
+                               color_camera: Optional[ColorCamera] = None,
+                               ) -> Optional[float]:
     """同じタイルの前壁まで接近し、実測で停止距離に達した場合だけ移動量を返す。"""
     stop_mm = args.stop_command_cm * 10.0
     max_travel = max(0.0, initial_clearance - stop_mm) + FRONT_APPROACH_EXTRA_MM
     deadline = time.monotonic() + args.turn_timeout_seconds
     previous_left, previous_right = motors.encoder_pair()
     travelled = 0.0
+    verify_after = None
+    started_at = time.monotonic()
+    dx, dy = tile_map.STEPS[tile_map.heading]
+    origin_tile = (tile_map.x, tile_map.y)
+    front_tile = (tile_map.x + dx, tile_map.y + dy)
+    check_black = (origin_tile not in tile_map.blue_tiles and front_tile not in tile_map.blue_tiles)
     try:
         while not stopping.is_set():
             current_left, current_right = motors.encoder_pair()
@@ -3371,24 +5240,50 @@ def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
                           + abs(signed_encoder_delta(current_right, previous_right))) / 2.0 * (
                               math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
             previous_left, previous_right = current_left, current_right
+            if check_black and color_camera is not None and color_camera.black_seen_since(started_at):
+                motors.stop(force=True)
+                left, right = motors.encoder_pair()
+                if not color_camera.black_seen_since(started_at):
+                    continue
+                coast = (abs(signed_encoder_delta(left, previous_left))
+                         + abs(signed_encoder_delta(right, previous_right))) / 2.0
+                travelled += coast * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+                tile_map.record_black_tile(front_tile)
+                recovered = retreat_from_black(motors, lidar, stopping, travelled,
+                                               args.turn_timeout_seconds)
+                if not recovered:
+                    stopping.set()
+                    return None
+                return 0.0
             scan = lidar.snapshot()
             check_lidar(lidar, scan)
             frame, _, front, left, right, left_ahead, right_ahead = process_and_render(
-                scan, travelled, "BEFORE TURN: APPROACH FRONT")
+                scan, travelled, "BEFORE TURN: APPROACH FRONT", render_images=view.image_output_enabled)
             view.update(frame)
-            if front is None or not math.isfinite(front):
-                print("[TURN APPROACH] 前壁を見失ったため旋回せず停止")
+            if front is None:
+                front, _ = front_wall_measurement(pipeline_for_scan(scan).lines,
+                                                  initial_clearance + FRONT_TURN_BOUNDARY_TOLERANCE_MM)
+            now = time.monotonic()
+            if now >= deadline:
+                print("[TURN APPROACH] 停止距離を確認できず時間上限。旋回せず停止")
                 return None
+            if verify_after is not None and now < verify_after:
+                stopping.wait(CONTROL_INTERVAL_SECONDS)
+                continue
+            if front is None or not math.isfinite(front):
+                motors.stop()
+                stopping.wait(CONTROL_INTERVAL_SECONDS)
+                continue
             if front <= stop_mm:
-                print(f"[TURN APPROACH] 停止距離へ到達: front={front:.1f}mm")
+                if verify_after is not None:
+                    print(f"[TURN APPROACH] 停止した状態で規定距離を確認: front={front:.1f}mm")
+                    return travelled
                 motors.stop(force=True)
-                final_left, final_right = motors.encoder_pair()
-                travelled += (abs(signed_encoder_delta(final_left, previous_left))
-                              + abs(signed_encoder_delta(final_right, previous_right))) / 2.0 * (
-                                  math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
-                return travelled
-            if (travelled >= max_travel or time.monotonic() >= deadline
-                    or front > initial_clearance + FRONT_APPROACH_EXTRA_MM):
+                verify_after = time.monotonic() + POINT_LIFETIME_SECONDS + CONTROL_INTERVAL_SECONDS
+                stopping.wait(CONTROL_INTERVAL_SECONDS)
+                continue
+            verify_after = None
+            if travelled >= max_travel or front > initial_clearance + FRONT_APPROACH_EXTRA_MM:
                 print("[TURN APPROACH] 未到達で接近上限。旋回せず停止")
                 return None
             distance_error, angle_error, _ = running_wall_guidance(
@@ -3405,7 +5300,7 @@ def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
 
 def navigation_turn(motors: Motors, lidar: MS200, view: SharedView,
                     stopping: threading.Event, desired_heading: int,
-                    args: argparse.Namespace) -> Optional[bool]:
+                    args: argparse.Namespace, color_camera: Optional[ColorCamera] = None) -> Optional[bool]:
     """True=完了、False=失敗、None=接近後の地図で進路の再選択が必要。"""
     relative = (desired_heading - tile_map.heading) % 4
     if relative == 0:
@@ -3416,23 +5311,35 @@ def navigation_turn(motors: Motors, lidar: MS200, view: SharedView,
     check_lidar(lidar, reference)
     before_lines = capture_hough_scan(reference)
     stop_mm = args.stop_command_cm * 10.0
-    front, _ = front_wall_measurement(before_lines.lines, stop_mm)
+    wall_limit = tile_boundary_clearance_mm(tile_map, 0) + FRONT_TURN_BOUNDARY_TOLERANCE_MM
+    front, _ = front_wall_measurement(before_lines.lines, wall_limit)
     # 地図の「現タイルに壁あり」と走行の「停止距離へ到達」を分離する。
     # 次タイル奥の壁が見えているだけの分岐・探索旋回には適用しない。
+    dx, dy = tile_map.STEPS[tile_map.heading]
+    front_tile = (tile_map.x + dx, tile_map.y + dy)
     if (front is not None and math.isfinite(front)
-            and stop_mm < front <= tile_boundary_clearance_mm(tile_map, 0)):
+            and stop_mm < front <= wall_limit and front_tile not in tile_map.black_tiles):
         print(f"[TURN APPROACH] front={front:.1f}mm > stop={stop_mm:.1f}mm。先に接近")
         tile_map.begin_forward_segment()
-        distance = approach_front_before_turn(motors, lidar, view, stopping, args, front)
-        if distance is None or stopping.is_set():
-            return False
-        walls = observe_tile_walls(lidar, view, stopping, front_stop=True)
+        distance = approach_front_before_turn(motors, lidar, view, stopping, args, front,
+                                              color_camera=color_camera)
         if stopping.is_set():
             return False
-        tile_map.finish_forward(distance, walls)
-        # 接近が5cm未満でも、座標を動かさず壁観測を更新して再探索する。
-        tile_map.refresh_wall_observation(walls)
-        print("[TURN APPROACH] 接近後の地図を更新。停止失敗ではなく進路を再探索")
+        if front_tile in tile_map.black_tiles:
+            view.set_turn_message("黒タイルから後退: 進路再探索")
+            return None
+        if distance is None:
+            view.set_turn_message("前壁の規定距離を確認できないため旋回待機")
+            return False
+        stopped_at = motors.stopped_since
+        observe_tile_walls(lidar, view, stopping, front_stop=False, motors=motors)
+        if stopping.is_set():
+            return False
+        colors = (color_camera.arrival_colors(stopped_at, reached_target=False)
+                  if color_camera is not None and stopped_at is not None else ())
+        tile_map.finish_forward(distance, {}, camera_colors=colors)
+        tile_map.refresh_wall_observation(observe_tile_walls(lidar, view, stopping, motors=motors))
+        print("[TURN APPROACH] 停止観測後に進路を再探索")
         view.set_turn_message("接近完了: 地図更新・進路再探索")
         return None
     # 通常旋回は既存のHough＋エンコーダ処理。終了後は全距離の側壁で補正する。
@@ -3451,19 +5358,33 @@ def navigation_turn(motors: Motors, lidar: MS200, view: SharedView,
     )
     if stopping.is_set():
         return False
-    tile_map.turn(direction, nominal, rotation)
+    if nominal != 180:
+        tile_map.turn(direction, nominal, rotation)
     wait_after_turn(lidar, view, stopping, args.turn_settle_seconds)
     if stopping.is_set():
         return False
+    if nominal == 180:
+        verified = align_to_expected_scan(
+            motors, lidar, view, stopping, expected, expected_rot,
+            min(ALIGNMENT_POWER, args.turn_power),
+            args.turn_90_counts * args.turn_180_scale,
+            args.turn_timeout_seconds, stop_mm, verify_uturn=True,
+        )
+        if not verified or stopping.is_set():
+            return False
+        with view.lock:
+            residual = view.turn_error_deg
+        tile_map.turn(direction, nominal, rotation, verified_residual=residual)
+        return True
     # 同じ誤差へHough追加補正と側壁補正を二重適用しない。
     return align_sidewalls_unlimited(motors, lidar, view, stopping, args, phase="TURN")
 
-# display_manager5.pyだけがGPIO22を物理的に確保する。
+# display_manager5.pyだけがGPIO17を物理的に確保する。
 ROBOT_BUTTON_SOCKET = Path(os.environ.get("ROBOT_BUTTON_SOCKET", "/dev/shm/robocup_gpio22_press.sock"))
 
 
 class RobotButtonPressReceiver:
-    """UNIX datagramでGPIO22の押下を受け取る。GPIO22ピンは操作しない。"""
+    """UNIX datagramでGPIO17の押下を受け取る。GPIO17ピンは操作しない。"""
 
     def __init__(self, callback):
         self.callback = callback
@@ -3478,11 +5399,11 @@ class RobotButtonPressReceiver:
             except FileNotFoundError:
                 pass
             self.socket.bind(str(ROBOT_BUTTON_SOCKET))
-            os.chmod(ROBOT_BUTTON_SOCKET, 0o660)
+            os.chmod(ROBOT_BUTTON_SOCKET, 0o666)
             self.socket.settimeout(0.2)
             self.thread = threading.Thread(target=self._listen, name="gpio22-button-ipc", daemon=True)
             self.thread.start()
-            print(f"[GPIO22] display_managerからの押下受信を開始: {ROBOT_BUTTON_SOCKET}")
+            print(f"[GPIO17] display_managerからの押下受信を開始: {ROBOT_BUTTON_SOCKET}")
         except BaseException:
             self.socket.close()
             raise
@@ -3495,13 +5416,13 @@ class RobotButtonPressReceiver:
                 continue
             except OSError:
                 if not self.stop_event.is_set():
-                    print("[GPIO22] ボタン受信ソケットが閉じました")
+                    print("[GPIO17] ボタン受信ソケットが閉じました")
                 return
             if message == b"PRESS":
                 try:
                     self.callback()
                 except Exception as exc:
-                    print(f"[GPIO22] 押下コールバックでエラー: {exc}")
+                    print(f"[GPIO17] 押下コールバックでエラー: {exc}")
 
     def close(self):
         self.stop_event.set()
@@ -3543,23 +5464,15 @@ class EmergencyRestartButtons:
         self._lock = threading.RLock()
         self._stopping: Optional[threading.Event] = None
         self._motors: Optional[Motors] = None
-        # GPIO27・17のみロボットが所有。GPIO22はdisplay_managerの単一所有。
+        # GPIO17の赤ボタンはdisplay_managerが所有。走行側はGPIO27のみを確保する。
         self.btn3 = Button(27, pull_up=True, bounce_time=0.05)
-        try:
-            self.btn4 = Button(17, pull_up=True, bounce_time=0.05)
-        except Exception:
-            self.btn3.close()
-            raise
         self.btn3.when_pressed = self._emergency_press
-        self.btn4.when_pressed = self._unused_press
         try:
             self.btn1_receiver = RobotButtonPressReceiver(self._start_press)
         except Exception:
             self.btn3.close()
-            self.btn4.close()
             raise
-        print("[GPIO] Button1=GPIO22: display_manager経由 / Button3=GPIO27: 緊急停止と再待機 "
-              "/ Button4=GPIO17: 予備")
+        print("[GPIO] 赤ボタン=GPIO17: display_manager経由 / Button3=GPIO27: 緊急停止と再待機")
 
     def _start_press(self) -> None:
         """0.5秒以内の2連打は、始動操作よりも優先して終了する。"""
@@ -3586,10 +5499,6 @@ class EmergencyRestartButtons:
         elif not self.reset_requested.is_set() and not self.btn3.is_pressed:
             self.start_requested.set()
             print("[GPIO] Button 1 pressed: single/ダブル判定待ち")
-
-    @staticmethod
-    def _unused_press() -> None:
-        print("[GPIO] Button 4 pressed: 未割り当て")
 
     def _emergency_press(self) -> None:
         # 最初にラッチ。以降、モーターのdrive()は非ゼロ出力を無視する。
@@ -3633,7 +5542,7 @@ class EmergencyRestartButtons:
     def wait_for_start(self, stopping: threading.Event, allow_enter: bool = True) -> bool:
         """待機中は駆動しない。ボタン1またはVS CodeターミナルのEnterで開始。"""
         self.start_requested.clear()  # 走行中に押されたボタン1を持ち越さない
-        message = ("Button1(GPIO22)またはEnter" if allow_enter else "Button1(GPIO22)のみ")
+        message = ("赤ボタン(GPIO17)またはEnter" if allow_enter else "赤ボタン(GPIO17)のみ")
         print(f"[STANDBY] モーター停止中。{message}で走行開始。")
         stdin_enabled = allow_enter and sys.stdin is not None and sys.stdin.isatty()
         while not stopping.is_set() and not self.reset_requested.is_set():
@@ -3670,9 +5579,8 @@ class EmergencyRestartButtons:
     def close(self) -> None:
         # 先に受信スレッドを終了してからボタンと制御状態を破棄する。
         self.btn1_receiver.close()
-        for button in (self.btn3, self.btn4):
-            button.when_pressed = None
-            button.close()
+        self.btn3.when_pressed = None
+        self.btn3.close()
 
 
 def _robot_process_ancestors() -> set[int]:
@@ -3720,10 +5628,15 @@ def _active_robot_processes() -> list[tuple[int, str]]:
             continue
         if not arguments:
             continue
+        try:
+            if (item / "stat").read_text(encoding="ascii").split(") ", 1)[1].split()[0] == "Z":
+                continue
+        except (OSError, IndexError):
+            continue
         binary = os.path.basename(arguments[0]).lower()
         if not ("python" in binary or "debugpy" in binary):
             continue
-        if any(os.path.basename(arg) == "robot_mapping5.py" for arg in arguments[1:]):
+        if any(os.path.basename(arg) in {"robot_mapping5.py", "robot_mapping6.py"} for arg in arguments[1:]):
             found.append((candidate_pid, " ".join(arguments)[:200]))
     return found
 
@@ -3731,7 +5644,20 @@ def _active_robot_processes() -> list[tuple[int, str]]:
 def _acquire_robot_instance_lock():
     """二重起動を禁止する。debugpyの親プロセスは除外して判定する。"""
     lock_path = "/tmp/robocup_robot_mapping5.lock"
-    lock = open(lock_path, "a+", encoding="ascii")
+    writable = True
+    try:
+        # sticky /tmp (fs.protected_regular=1) で他UID所有の既存ファイルにO_CREATするとPermissionErrorになるのを回避
+        fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+    except FileNotFoundError:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+        try:
+            os.chmod(lock_path, 0o666)
+        except OSError:
+            pass
+    except PermissionError:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+        writable = False
+    lock = os.fdopen(fd, "r+" if writable else "r", encoding="ascii")
     try:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         others = _active_robot_processes()
@@ -3741,10 +5667,14 @@ def _acquire_robot_instance_lock():
                 "robot_mapping5.pyが既に実行されています。二重起動はモーター競合の危険があるため停止しました。 "
                 + details + "。既存プログラムを安全に停止してから再実行してください。"
             )
-        lock.seek(0)
-        lock.truncate()
-        lock.write(str(os.getpid()) + "\n")
-        lock.flush()
+        if writable:
+            try:
+                lock.seek(0)
+                lock.truncate()
+                lock.write(str(os.getpid()) + "\n")
+                lock.flush()
+            except OSError:
+                pass
     except BaseException:
         lock.close()
         raise
@@ -3756,10 +5686,13 @@ def run(args: argparse.Namespace) -> None:
     instance_lock = _acquire_robot_instance_lock()
     color_camera = None
     try:
+        wall_log = WallObservationLog(args.angle_offset) if args.browser_display else None
         buttons = EmergencyRestartButtons()
         try:
             if args.color_camera is not None:
-                color_camera = ColorCamera(args.color_camera, tuple(args.color_roi))
+                color_camera = ColorCamera(args.color_camera, tuple(args.color_roi),
+                                           red_threshold=args.red_coverage_threshold,
+                                           blue_threshold=args.blue_coverage_threshold)
                 color_camera.thread.start()
             restarting = False
             while True:
@@ -3768,9 +5701,10 @@ def run(args: argparse.Namespace) -> None:
                 stopping = threading.Event()
                 buttons.begin_cycle(stopping)
                 GOAL_DISPLAY_ACTIVE.clear()
+                BLUE_DISPLAY_ACTIVE.clear()
                 try:
                     _run_unlocked(args, buttons, stopping, restart_standby=restarting,
-                                  color_camera=color_camera)
+                                  color_camera=color_camera, wall_log=wall_log)
                 except Exception as exc:
                     if not buttons.reset_requested.is_set():
                         raise
@@ -3794,27 +5728,48 @@ def run(args: argparse.Namespace) -> None:
         instance_lock.close()
 
 
+def backup_previous_map(path: Path) -> Optional[Path]:
+    """新規探索が既存のJSONを無断消去しないよう、起動前のマップを退避する。"""
+    if not path.is_file():
+        return None
+    backup = path.with_name(
+        f"{path.stem}.backup-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}{path.suffix}")
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(path, backup)  # 失敗時は例外。既存マップへ上書きを始めない。
+    print(f"[MAP BACKUP] previous map preserved: {backup}")
+    return backup
+
+
 def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                   stopping: threading.Event, restart_standby: bool = False,
-                  color_camera: Optional[ColorCamera] = None) -> None:
+                  color_camera: Optional[ColorCamera] = None,
+                  wall_log: Optional[WallObservationLog] = None) -> None:
     """停止を起点とした最短frontier探索。再起動時のマップは保持。"""
     global tile_map
+    checkpoint_restored = False
     if restart_standby:
         tile_map.suspend_updates()
-        print(f"[MAP] GPIO27: {len(tile_map.visited)}到達済みタイルを保持（更新なし）")
+        checkpoint_restored = tile_map.restore_checkpoint()
+        if not checkpoint_restored:
+            print(f"[MAP] GPIO27: 銀タイル未記録。現在地と{len(tile_map.visited)}到達済みタイルを保持")
     else:
         tile_map = TileMap()
-        tile_map.path = Path(args.map_file).expanduser().resolve()
-        tile_map.save()
+        # LiDARを見るだけ／スタートボタンを押す前には既存JSONを書き換えない。
+        # 開始決定後に旧JSONをバックアップし、新規探索用に初期化する。
     lidar = MS200(args.lidar_port, args.lidar_baud, args.angle_offset)
+    lidar.wall_observation_log = wall_log
     motors: Optional[Motors] = None
-    view = SharedView()
+    view = SharedView(image_output_enabled=(args.browser_display or args.lcd_mode in
+                                           ("web", "lidar", "turn", "cycle")))
     server: Optional[uvicorn.Server] = None
     lcd_thread: Optional[threading.Thread] = None
     previous_sigint, previous_sigterm = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     command = "WAIT" if not args.view_only else "VIEW ONLY"
+    black_check_since = 0.0
+    last_blue_sample: Optional[float] = None
+    distance_at_blue = 0.0
     returning = False
     last_route: Optional[tuple[tuple[int, int], ...]] = None
     current_target: Optional[tuple[int, int]] = None
@@ -3825,17 +5780,34 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
     last_render = 0.0
     last_control = 0.0
     last_guidance = 0.0
+    pending_forward_angle: Optional[float] = None
     cached_guidance = (0.0, 0.0, "ANGLE ONLY: WAIT")
     center_retry_count = 0
     front_approach = FrontWallApproach()
     side_filter = SideWallFilter()
+    blue_tracker = BlueTileTracker(
+        coverage_threshold=args.blue_coverage_threshold,
+        candidate_distance_mm=args.blue_candidate_mm,
+    )
+    red_tracker = RedForwardExtension(coverage_threshold=args.red_coverage_threshold)
     wall_clearance = None
     left_clearance = right_clearance = left_ahead = right_ahead = None
     previous_left = previous_right = 0
     segment_start_scan: Optional[Scan] = None
     start_lateral_error_mm = 0.0
+
+    def record_navigation(event: str, **details) -> None:
+        if wall_log is not None:
+            with view.lock:
+                turn_message = view.turn_message
+            wall_log.record(event, tile_map, {}, {}, command=command,
+                            target=current_target, segment_no=segment_no,
+                            travelled_mm=round(travelled, 2), turn_message=turn_message, **details)
+
     try:
-        server = start_web(view, args.web_port, color_camera)
+        record_navigation("RUN_CYCLE_START", restart_standby=restart_standby)
+        if args.browser_display:
+            server = start_web(view, args.web_port, color_camera, blue_tracker, red_tracker, wall_log)
         if args.lcd_mode != "off":
             lcd_thread = threading.Thread(
                 target=lcd_mirror_loop,
@@ -3846,16 +5818,37 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
         wait_for_lidar(lidar)
         if stopping.is_set():
             return
-        print(f"{PROGRAM_VERSION}: Web全体 / ST7789={args.lcd_mode} / 最短frontier探索")
+        print(f"{PROGRAM_VERSION}: Web={'ON' if args.browser_display else 'OFF'} / "
+              f"ST7789={args.lcd_mode} / 最短frontier探索")
         if args.view_only:
             while not stopping.is_set():
                 render(lidar, view, 0.0, "VIEW ONLY")
                 stopping.wait(RENDER_INTERVAL_SECONDS)
             return
-        if not buttons.wait_for_start(stopping, allow_enter=not restart_standby):
-            return
-        if stopping.is_set() or buttons.exit_requested.is_set():
-            return
+        while True:
+            if not buttons.wait_for_start(stopping, allow_enter=not restart_standby):
+                return
+            if stopping.is_set() or buttons.exit_requested.is_set():
+                return
+            if not checkpoint_restored:
+                break
+            walls = observe_tile_walls(lidar, view, stopping)
+            if stopping.is_set() or buttons.exit_requested.is_set():
+                return
+            if tile_map.checkpoint_heading_matches(walls):
+                break
+            print("[CHECKPOINT] LiDARと記録済みの壁が不一致。車体を矢印へ向け直してください")
+            if view.image_output_enabled:
+                render(lidar, view, 0.0, "CHECKPOINT: FACE " + tile_map.DIRECTIONS[tile_map.heading])
+        start_colors = color_camera.colors_since(0.0) if color_camera and not restart_standby else ()
+        if not restart_standby:
+            destination = Path(args.map_file).expanduser()
+            if not destination.is_absolute():
+                destination = DATA_ROOT / "tile_datafile" / destination
+            destination = destination.resolve()
+            backup_previous_map(destination)
+            tile_map.path = destination
+            tile_map.save()
         motors = Motors(args.motor_port, emergency=buttons.reset_requested)
         buttons.attach_motors(motors)
         motors.start()
@@ -3863,6 +5856,10 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             return
         if restart_standby:
             tile_map.resume_updates()
+            if checkpoint_restored:
+                with tile_map.lock:
+                    tile_map.heading_status = "CHECKPOINT_RESUMED"
+                    tile_map.save()
             print("[MAP] GPIO27後はマップ保持。5cm以上前進して通常停止するまで更新しない")
         else:
             # 元の初回スタート姿勢合わせは維持する。
@@ -3872,11 +5869,14 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                                         args.stop_command_cm * 10.0):
                 return
             # スタートタイルだけ0cmの停止観測で作成する。
-            observed_since = time.monotonic()
-            start_walls = observe_tile_walls(lidar, view, stopping)
+            observed_since = motors.stopped_since if motors.stopped_since is not None else time.monotonic()
+            start_walls = observe_tile_walls(lidar, view, stopping, motors=motors)
             if stopping.is_set():
                 return
-            colors = color_camera.colors_since(observed_since) if color_camera else ()
+            colors = (color_camera.arrival_colors(observed_since, reached_target=True)
+                      if color_camera else ())
+            if not colors and "silver" in start_colors:
+                colors = start_colors
             tile_map.finish_forward(0.0, start_walls, camera_colors=colors)
             # 初期タイルの観測直後も車体の中心ずれを推定して次の進行量へ反映。
             initial_scan = lidar.snapshot()
@@ -3894,8 +5894,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             nonlocal last_control, last_render, segment_no, command, side_filter
             nonlocal wall_clearance, left_clearance, right_clearance, left_ahead, right_ahead
             nonlocal start_lateral_error_mm, navigation_retryable
-            nonlocal center_retry_count, last_guidance, cached_guidance
-            nonlocal front_approach
+            nonlocal center_retry_count, last_guidance, cached_guidance, pending_forward_angle
+            nonlocal front_approach, black_check_since, last_blue_sample, distance_at_blue
             navigation_retryable = False
             if stopping.is_set():
                 return False
@@ -3923,29 +5923,44 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 else:
                     returning = True
             blocked: set[frozenset] = set()
+            backtrack_reoriented = False
             # 通路手前に実障害物があれば、別方向を試す。無限旋回は避ける。
             for attempt in range(8):
                 if stopping.is_set():
                     return False
                 fresh = lidar.snapshot()
                 check_lidar(lidar, fresh)
-                # 再観測は壁だけ更新。未知→開放を反映し、Noneで既知情報を消さない。
-                confirmed_walls = observe_tile_walls(lidar, view, stopping)
+                confirmed_walls = observe_tile_walls(lidar, view, stopping, motors=motors)
                 if stopping.is_set():
                     return False
-                tile_map.refresh_wall_observation(confirmed_walls)
                 fresh = lidar.snapshot()
                 check_lidar(lidar, fresh)
+                fresh_walls = classify_scan_walls(fresh)
+                map_changed = tile_map.reconcile_verified_walls(confirmed_walls, fresh_walls)
+                if wall_log is not None:
+                    wall_log.record(
+                        "WALL_MAP_RECONCILE", tile_map, {"latest": (fresh, fresh_walls)}, fresh_walls,
+                        observation_seq=wall_log.last_observation_seq, map_changed=map_changed,
+                    )
+                merged_live_walls = {}
+                for relative in range(4):
+                    fresh_value = fresh_walls.get(relative)
+                    stopped_value = confirmed_walls.get(relative)
+                    if 1 in (fresh_value, stopped_value):
+                        merged_live_walls[relative] = 1
+                    elif 0 in (fresh_value, stopped_value):
+                        merged_live_walls[relative] = 0
+                live, live_blocked = navigation_directions(fresh, tile_map, walls=merged_live_walls)
                 with tile_map.lock:
-                    current_tile = tile_map.tiles.get((tile_map.x, tile_map.y), {})
-                    navigation_walls = {}
-                    for relative in range(4):
-                        direction = tile_map.DIRECTIONS[(tile_map.heading + relative) % 4]
-                        navigation_walls[relative] = (current_tile[direction]
-                            if current_tile.get("known", {}).get(direction, False)
-                            else confirmed_walls.get(relative))
-                live, live_blocked = navigation_directions(fresh, tile_map, walls=navigation_walls)
-                forward_plan = mapped_forward_unvisited_plan(tile_map)
+                    here = (tile_map.x, tile_map.y)
+                    for d in live_blocked:
+                        dx, dy = tile_map.STEPS[d]
+                        blocked.add(_edge_key(here, (here[0] + dx, here[1] + dy)))
+                    for d in live:
+                        if d not in live_blocked:
+                            dx, dy = tile_map.STEPS[d]
+                            blocked.discard(_edge_key(here, (here[0] + dx, here[1] + dy)))
+                forward_plan = mapped_forward_unvisited_plan(tile_map, blocked_edges=blocked)
                 with tile_map.lock:
                     here = (tile_map.x, tile_map.y)
                     front_delta = tile_map.STEPS[tile_map.heading]
@@ -3957,17 +5972,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                           f"known={local_tile.get('known', {}).get(front_direction, False)}, "
                           f"wall={local_tile.get(front_direction)}, "
                           f"mapped_priority={forward_plan is not None}")
-                    for d in live_blocked:
-                        if forward_plan is not None and d == tile_map.heading:
-                            # 1辺分先の壁や一時ノイズで、確定済みの前方を落とさない。
-                            # 衝突防止は前進直前と走行中の停止距離判定で行う。
-                            continue
-                        dx, dy = tile_map.STEPS[d]
-                        blocked.add(_edge_key(here, (here[0] + dx, here[1] + dy)))
-                    if forward_plan is not None:
-                        blocked.discard(_edge_key(here, forward_plan.target))
                 if forward_plan is not None:
                     returning = False
+                verify_backtrack_front = False
                 if returning:
                     route = shortest_return_path(tile_map, blocked_edges=blocked)
                     if route is None:
@@ -3992,33 +5999,46 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     plan = forward_plan or shortest_unvisited_plan(
                         tile_map, min_known=2, live_open=live, blocked_edges=blocked)
                     if plan is None:
-                        observation_route = shortest_observation_path(tile_map, blocked)
-                        if observation_route is None:
-                            command = "NAV: WAIT FRONTIER (UNKNOWN EDGES)"
-                            navigation_retryable = True
-                            print(f"[NAV] 未到達への開放辺・再観測地点への既知通路なし: "
-                                  f"現在=({tile_map.x},{tile_map.y}), "
-                                  f"到達={len(tile_map.visited)}。未知の辺へは進まず再観測")
-                            return False
-                        decision = observation_route
-                        rule = "REOBSERVE UNKNOWN EDGE"
+                        decision, verify_backtrack_front = goal_backtrack_step(
+                            tile_map, blocked, allow_reorient=not backtrack_reoriented)
+                        rule = "GOAL PATH ONE TILE"
+                        if decision is None:
+                            decision = shortest_observation_path(tile_map, blocked)
+                            rule = "REOBSERVE UNKNOWN EDGE"
+                            if decision is None:
+                                command = "NAV: WAIT FRONTIER (UNKNOWN EDGES)"
+                                navigation_retryable = True
+                                print(f"[NAV] 未到達・ゴール・再観測への通路が未確認: "
+                                      f"現在=({tile_map.x},{tile_map.y}), 到達={len(tile_map.visited)}")
+                                return False
                     else:
                         decision = plan.path
                         rule = ("MAPPED FRONT UNVISITED" if forward_plan is not None else
                                 "BOOTSTRAP 1-WALL" if plan.bootstrap else "FRONTIER >=2 WALLS")
                 last_route = decision
                 current_target = decision[1]
+                if current_target in tile_map.black_tiles:
+                    blocked.add(_edge_key(decision[0], current_target))
+                    continue
                 desired = heading_toward(decision[0], decision[1])
                 # BFSの経路全体ではなく、直近の1辺が壁を越えないことを旋回前にも確認。
                 with tile_map.lock:
                     edge_allowed = current_target in set(_map_edges(
                         tile_map, (tile_map.x, tile_map.y), live, blocked))
-                if not edge_allowed:
+                if not edge_allowed and not verify_backtrack_front:
                     blocked.add(_edge_key(decision[0], current_target))
                     continue
+                if verify_backtrack_front:
+                    backtrack_reoriented = True
                 print(f"[NAV] {rule}: target={decision[-1]}, shortest={len(decision)-1}辺, "
                       f"next={current_target}, visited={len(tile_map.visited)}")
-                turn_result = navigation_turn(motors, lidar, view, stopping, desired, args)
+                turning = desired != tile_map.heading
+                if turning:
+                    record_navigation("TURN_START", desired_heading=tile_map.DIRECTIONS[desired], rule=rule)
+                turn_result = navigation_turn(motors, lidar, view, stopping, desired, args,
+                                              color_camera=color_camera)
+                if turning:
+                    record_navigation("TURN_RESULT", turn_result=turn_result)
                 if turn_result is None:
                     # 接近前の経路と一時禁止辺は破棄し、最新地図から次の動作を選ぶ。
                     blocked.clear()
@@ -4032,28 +6052,30 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     return False
                 if stopping.is_set():
                     return False
-                # 旋回後の方角で実障害物を再評価。通行不可ならマップを書き換えず候補を除外。
+                # 旋回後はLiDARで安全確認。既存の壁情報は通常観測では変更しない。
                 fresh = lidar.snapshot()
                 check_lidar(lidar, fresh)
-                lines = process_pipeline(fresh.points[:, :2]).lines
+                post_turn_walls = classify_scan_walls(fresh)
+                lines = pipeline_for_scan(fresh).lines
                 clear = front_wall_clearance_mm(lines)
-                _, fresh_blocked = navigation_directions(fresh, tile_map)
+                fresh_open, fresh_blocked = navigation_directions(fresh, tile_map, walls=post_turn_walls)
                 immediate_obstacle = (
                     (clear is not None and clear <= args.stop_command_cm * 10.0)
                     or raw_corridor_has_obstacle(
                         fresh, 0.0, ROBOT_RADIUS_MM + args.stop_command_cm * 10.0))
-                if forward_plan is not None and immediate_obstacle:
-                    # 地図と実測が矛盾しても勝手に左折/Uターンせず、停止して再観測。
-                    command = "NAV: MAPPED FRONT WAIT OBSTACLE"
-                    navigation_retryable = True
-                    print(f"[NAV] 地図は前方未到達・壁なしだが停止距離内に障害物: "
-                          f"front={clear} mm。別方向へ曲がらず停止・再観測")
-                    return False
-                if forward_plan is None and (
-                        tile_map.heading in fresh_blocked or immediate_obstacle):
+                if (tile_map.heading in fresh_blocked or immediate_obstacle
+                        or (verify_backtrack_front and tile_map.heading not in fresh_open)):
+                    front_dir = tile_map.DIRECTIONS[tile_map.heading]
+                    motors.stop(force=True)
+                    # この進路は停止・見直しになった。独立2回同値の辺だけを訂正。
+                    verified = observe_tile_walls(lidar, view, stopping, motors=motors)
+                    if stopping.is_set():
+                        return False
+                    tile_map.sync_live_lidar_walls(verified)
                     edge = _edge_key((tile_map.x, tile_map.y), current_target)
                     blocked.add(edge)
-                    print(f"[NAV] 正面障害物を検出。{current_target}を一時除外して再探索 (attempt={attempt+1})")
+                    print(f"[NAV STOP & REPLAN] 前方({front_dir})で停止/迂回 (front={clear}mm)。"
+                          f"確認できた不一致のみ訂正 (attempt={attempt+1})")
                     continue
                 target_mm = distance_to_next_center(tile_map, current_target)
                 if 0.0 < target_mm < MAP_MIN_ADVANCE_MM:
@@ -4076,9 +6098,16 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 center_retry_count = 0
                 front_approach = FrontWallApproach()
                 last_guidance = 0.0
+                pending_forward_angle = None
                 cached_guidance = (0.0, 0.0, "ANGLE ONLY: WAIT")
                 travelled = 0.0
                 tile_map.begin_forward_segment()
+                blue_tracker.begin_segment(
+                    (tile_map.x, tile_map.y),
+                    current_target,
+                    tile_map.DIRECTIONS[tile_map.heading],
+                )
+                red_tracker.begin_segment()
                 segment_start_scan = lidar.snapshot()
                 previous_left, previous_right = motors.encoder_pair()
                 side_filter = SideWallFilter()
@@ -4086,6 +6115,10 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 last_control = time.monotonic()
                 last_render = 0.0
                 command = f"NAV {rule} S{segment_no} to {current_target}"
+                black_check_since = time.monotonic()
+                last_blue_sample = None
+                distance_at_blue = 0.0
+                record_navigation("FORWARD_START", target_mm=target_mm)
                 motors.drive(BASE_POWER, BASE_POWER)
                 return True
             navigation_retryable = True
@@ -4096,6 +6129,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
         def wait_for_route() -> bool:
             """経路情報不足で固定待機せず、停止状態で周期的に再探索。"""
             nonlocal command
+            record_navigation("NAV_WAIT", retryable=navigation_retryable)
             next_try = 0.0
             while not stopping.is_set() and not buttons.exit_requested.is_set():
                 motors.stop(force=True)
@@ -4107,16 +6141,60 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 stopping.wait(0.15)
             return False
 
+        def handle_black_tile() -> Optional[bool]:
+            nonlocal command, travelled, previous_left, previous_right
+            nonlocal last_blue_sample, distance_at_blue
+            if color_camera is None or current_target is None:
+                return None
+
+            blue_at = color_camera.latest_blue_at()
+            if blue_at is not None and blue_at >= black_check_since and blue_at != last_blue_sample:
+                last_blue_sample = blue_at
+                distance_at_blue = travelled
+            moved_past_blue = travelled - distance_at_blue >= BLACK_AFTER_BLUE_MIN_ADVANCE_MM
+            if not moved_past_blue and (blue_tracker.origin_is_blue or blue_tracker.blue_candidate == current_target):
+                return None
+            passed_blue_at = last_blue_sample if moved_past_blue else None
+            previously_blue = current_target in tile_map.blue_tiles
+            if not color_camera.black_seen_since(black_check_since, passed_blue_at=passed_blue_at,
+                                                 previously_blue=previously_blue):
+                return None
+            motors.stop(force=True)
+            if stopping.is_set():
+                return False
+            left, right = motors.encoder_pair()
+            if not color_camera.black_seen_since(black_check_since, passed_blue_at=passed_blue_at,
+                                                 previously_blue=previously_blue):
+                return None
+            coast_counts = (abs(signed_encoder_delta(left, previous_left))
+                            + abs(signed_encoder_delta(right, previous_right))) / 2.0
+            travelled += coast_counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+            print(f"[BLACK] {current_target} を検出。前進量 {travelled:.1f}mm を後退")
+            command = f"BLACK {current_target}: RETREAT"
+            tile_map.record_black_tile(current_target)
+            recovered = retreat_from_black(motors, lidar, stopping, travelled,
+                                           args.turn_timeout_seconds)
+            if not recovered:
+                return False
+            travelled = 0.0
+            return next_step() or wait_for_route()
+
         if not next_step() and not wait_for_route():
             return
 
         while not stopping.is_set():
+            black_recovered = handle_black_tile()
+            if black_recovered is not None:
+                if not black_recovered:
+                    break
+                continue
             now = time.monotonic()
             scan = lidar.snapshot()
             check_lidar(lidar, scan)
             if now - last_render >= RENDER_INTERVAL_SECONDS:
                 (frame, _, wall_clearance, raw_left, raw_right,
-                 raw_left_ahead, raw_right_ahead) = process_and_render(scan, travelled, command)
+                 raw_left_ahead, raw_right_ahead) = process_and_render(
+                     scan, travelled, command, render_images=view.image_output_enabled)
                 (left_clearance, right_clearance, left_ahead, right_ahead) = side_filter.update(
                     raw_left, raw_right, raw_left_ahead, raw_right_ahead, now)
                 view.update(frame)
@@ -4134,10 +6212,36 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             travelled += step_mm
             total_travelled += step_mm
             last_control = now
+            if color_camera is not None:
+                blue_ratio, blue_age, blue_fresh = color_camera.blue_measurement(now)
+            else:
+                blue_ratio, blue_age, blue_fresh = 0.0, None, False
+            blue_tracker.update_forward(
+                step_mm=step_mm,
+                travelled_mm=travelled,
+                blue_ratio=blue_ratio,
+                sensor_age=blue_age,
+                is_fresh=blue_fresh,
+                pose_xy=(tile_map.x, tile_map.y),
+                heading=tile_map.DIRECTIONS[tile_map.heading],
+                motor_state="FORWARD",
+            )
+            if color_camera is not None:
+                red_ratio, red_age, red_fresh = color_camera.red_measurement(now)
+            else:
+                red_ratio, red_age, red_fresh = 0.0, None, False
+            if red_tracker.update_forward(step_mm=step_mm, red_ratio=red_ratio,
+                                          sensor_age=red_age, is_fresh=red_fresh):
+                target_mm += red_tracker.extension_mm
+                print(f"[RED FORWARD] 連続{red_tracker.red_streak_mm:.1f}mmの赤を確認。"
+                      f"目標前進を+{red_tracker.extension_mm:.1f}mm → {target_mm:.1f}mm "
+                      f"(区間{segment_no}、重複加算なし)")
+                command = f"RED +{red_tracker.extension_mm:.0f}mm S{segment_no}"
             at_front_wall = wall_clearance is not None and wall_clearance <= args.stop_command_cm * 10.0
             at_target = front_approach.distance_stop(
                 travelled, target_mm, wall_clearance, args.stop_command_cm * 10.0)
             if at_front_wall or at_target:
+                tile_processing_started = time.monotonic()
                 motors.stop(force=True)
                 observed_since = time.monotonic()
                 if stopping.is_set():
@@ -4147,18 +6251,67 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 travelled += (abs(signed_encoder_delta(final_left, previous_left)) +
                               abs(signed_encoder_delta(final_right, previous_right))) / 2.0 * (
                                   math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+                previous_left, previous_right = final_left, final_right
                 command = "STOP: FRONT WALL" if at_front_wall else "STOP: TILE CENTER"
                 if front_approach.limit_mm is not None and not at_front_wall:
                     command = "STOP: FRONT APPROACH END"
-                walls = observe_tile_walls(lidar, view, stopping, front_stop=at_front_wall)
+                observe_tile_walls(lidar, view, stopping, front_stop=False, motors=motors)
                 if stopping.is_set():
                     break
-                # 停止時だけマップ更新。5cm未満ならfinish_forwardが何もしない。
+                wall_processing_done = time.monotonic()
+                # 停止時は非破壊マージ。5cm未満は座標と属性を変更しない。
                 # 経路はエンコーダ中心で、LiDAR位置補正は信頼性検査を通した場合だけ。
                 lidar_motion = estimate_forward_motion(segment_start_scan, lidar.snapshot(), travelled)
                 lidar_distance = None if lidar_motion is None else lidar_motion[0]
-                colors = color_camera.colors_since(observed_since) if color_camera else ()
-                tile_map.finish_forward(travelled, walls, lidar_distance, camera_colors=colors)
+                black_recovered = handle_black_tile()
+                if black_recovered is not None:
+                    if not black_recovered:
+                        break
+                    continue
+                colors = (color_camera.arrival_colors(observed_since, reached_target=at_target and not at_front_wall)
+                          if color_camera else ())
+                # この停止点の地図座標を先に確定し、壁は更新後の姿勢で再観測する。
+                tile_map.finish_forward(travelled, {}, lidar_distance, camera_colors=colors)
+                tile_map.refresh_wall_observation(observe_tile_walls(lidar, view, stopping, motors=motors))
+                if stopping.is_set():
+                    break
+                map_processing_done = time.monotonic()
+                alignment_done = map_processing_done
+                center_reached_for_blue = bool(
+                    at_target or (at_front_wall and current_target is not None
+                                  and (tile_map.x, tile_map.y) == current_target)
+                )
+                if (not colors or "blue" in colors) and blue_tracker.verify_at_tile_stop(
+                    arrived_tile=(tile_map.x, tile_map.y),
+                    heading=tile_map.DIRECTIONS[tile_map.heading],
+                    travelled_mm=travelled,
+                    partial_mm=tile_map.partial_mm,
+                    center_reached=center_reached_for_blue,
+                    motor_state="STOPPED",
+                    confirmed_by_camera="blue" in colors,
+                ):
+                    tile_map.mark_blue_tile(
+                        tile_map.x,
+                        tile_map.y,
+                        event_id=blue_tracker.active_event_id,
+                    )
+                    command = f"BLUE TILE ({tile_map.x},{tile_map.y}): HOLD 5.0s"
+                    record_navigation("BLUE_HOLD_START")
+                    if not execute_blue_tile_hold(
+                        tracker=blue_tracker,
+                        tile=(tile_map.x, tile_map.y),
+                        heading=tile_map.DIRECTIONS[tile_map.heading],
+                        motors=motors,
+                        view=view,
+                        stopping=stopping,
+                        reset_requested=buttons.reset_requested,
+                        lcd_mode=args.lcd_mode,
+                        hold_seconds=BLUE_STOP_DURATION_SECONDS,
+                        blink_interval=BLUE_BLINK_INTERVAL_SECONDS,
+                    ):
+                        record_navigation("BLUE_HOLD_INTERRUPTED")
+                        break
+                    record_navigation("BLUE_HOLD_COMPLETE")
                 print(f"[NAV] STOP at {tile_map.x},{tile_map.y} after {travelled:.1f}mm")
                 # マップは停止時だけ更新。角度補正はその後の独立した
                 # 全距離LiDAR測定で行い、走行中の制御には一切混ぜない。
@@ -4167,6 +6320,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         break
                     if stopping.is_set():
                         break
+                    alignment_done = time.monotonic()
                     # 停止後の全距離LiDARでタイル中心からの偏差を検証。
                     # 壁2組が見えない軸では修正しない（推測で走らせない）。
                     center_scan = lidar.snapshot()
@@ -4176,6 +6330,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         print(f"[CENTER] 位置推定を修正: {center_info}")
                     else:
                         print(f"[CENTER] 壁不足/不整合。エンコーダ位置維持: {center_info}")
+                center_processing_done = time.monotonic()
                 # タイル境界を越えただけで中心到達とみなさない。バンプ空転で
                 # LiDAR実移動が不足したときは、同じ目標中心まで低速で補完する。
                 if (ENABLE_EXPERIMENTAL_BUMP_RECOVERY and not at_front_wall
@@ -4194,11 +6349,13 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             travelled = 0.0
                             front_approach = FrontWallApproach()
                             tile_map.begin_forward_segment()
+                            red_tracker.begin_segment()
                             segment_start_scan = fresh
                             previous_left, previous_right = motors.encoder_pair()
                             side_filter = SideWallFilter()
                             wall_clearance = left_clearance = right_clearance = left_ahead = right_ahead = None
                             last_guidance = last_render = 0.0
+                            pending_forward_angle = None
                             last_control = time.monotonic()
                             command = f"CENTER RETRY {center_retry_count}: {remaining:.0f}mm"
                             print(f"[CENTER RETRY] 同じ目標{current_target}まで残り{remaining:.1f}mmを補完")
@@ -4212,10 +6369,51 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 # 未確認のときは停止したままLiDARを定期的に再評価する。
                 if not next_step() and not wait_for_route():
                     break
+                print(f"[TILE TIME] total={time.monotonic() - tile_processing_started:.3f}s "
+                      f"walls={wall_processing_done - tile_processing_started:.3f}s "
+                      f"map={map_processing_done - wall_processing_done:.3f}s "
+                      f"align={alignment_done - map_processing_done:.3f}s "
+                      f"center={center_processing_done - alignment_done:.3f}s "
+                      f"route={time.monotonic() - center_processing_done:.3f}s "
+                      f"version={PROGRAM_VERSION}")
                 continue
             if now - last_guidance >= DISTANT_GUIDANCE_INTERVAL_SECONDS:
+                wall_fit = measure_sidewall_parallel_unlimited(scan)
+                wall_angle, angle_info = forward_wall_angle(scan, wall_fit)
+                previous_angle = pending_forward_angle
+                pending_forward_angle = (wall_angle if wall_angle is not None and math.isfinite(wall_angle)
+                                         and abs(wall_angle) >= FORWARD_ALIGN_TRIGGER_DEG else None)
+                if (pending_forward_angle is not None and previous_angle is not None
+                        and abs(pending_forward_angle - previous_angle) <= FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG):
+                    motors.stop(force=True)
+                    stopped_left, stopped_right = motors.encoder_pair()
+                    coast_counts = (abs(signed_encoder_delta(stopped_left, previous_left))
+                                    + abs(signed_encoder_delta(stopped_right, previous_right))) / 2.0
+                    coast_mm = coast_counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+                    travelled += coast_mm
+                    total_travelled += coast_mm
+                    command = f"FORWARD ALIGN: {wall_angle:+.1f} deg"
+                    print(f"[FORWARD ALIGN] 前進を中断: 側壁差={wall_angle:+.1f}deg")
+                    record_navigation("FORWARD_ALIGN_START", wall_angle_deg=wall_angle, angle_info=angle_info)
+                    render(lidar, view, travelled, command)
+                    if not align_sidewalls_unlimited(motors, lidar, view, stopping, args, phase="FORWARD"):
+                        command = "STOP: FORWARD ALIGN UNCONFIRMED"
+                        record_navigation("FORWARD_ALIGN_BLOCKED")
+                        navigation_retryable = False
+                        wait_for_route()
+                        break
+                    # 旋回で増えたエンコーダー値を前進量に含めない。
+                    previous_left, previous_right = motors.encoder_pair()
+                    side_filter = SideWallFilter()
+                    wall_clearance = left_clearance = right_clearance = left_ahead = right_ahead = None
+                    last_guidance = last_render = 0.0
+                    pending_forward_angle = None
+                    last_control = time.monotonic()
+                    command = f"FORWARD ALIGN: RESUME S{segment_no}"
+                    record_navigation("FORWARD_ALIGN_RESUMED")
+                    continue
                 cached_guidance = running_wall_guidance(
-                    scan, left_clearance, right_clearance, left_ahead, right_ahead)
+                    scan, left_clearance, right_clearance, left_ahead, right_ahead, wall_fit=wall_fit)
                 last_guidance = now
             distance_error, angle_error, guidance = cached_guidance
             base = NEAR_WALL_POWER if (wall_clearance is not None and
@@ -4231,8 +6429,12 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                                      -MAX_STEERING, MAX_STEERING))
             left, right = mix_motor_power(base, correction)
             motors.drive(left, right)
-            command = f"{guidance} NAV S{segment_no} L={left} R={right}"
+            command = (f"{guidance} NAV S{segment_no} "
+                       f"L={left * FORWARD_POWER_SCALE} R={right * FORWARD_POWER_SCALE}")
             stopping.wait(0.015)
+    except Exception as exc:
+        record_navigation("RUN_ERROR", error=f"{type(exc).__name__}: {exc}")
+        raise
     finally:
         stopping.set()
         try:
@@ -4240,6 +6442,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 motors.close()
         finally:
             buttons.detach_motors()
+            record_navigation("RUN_CYCLE_END", reset_requested=buttons.reset_requested.is_set(),
+                              exit_requested=buttons.exit_requested.is_set())
             try:
                 lidar.stop()
             finally:
@@ -4259,7 +6463,7 @@ def parse_args() -> argparse.Namespace:
         description="正面壁で進路を決め、低速旋回しながら連続走行する"
     )
     parser.add_argument("--map-file", default="tile_map.json",
-                        help="タイル情報JSONの保存先（起動ごとに新規マップ）")
+                        help="タイル情報JSONの保存先。相対パスは tile_datafile 内（旧ファイルは起動時に退避）")
     parser.add_argument("--lidar-port", default="/dev/ttyAMA0")
     parser.add_argument("--lidar-baud", type=int, default=230400)
     parser.add_argument("--motor-port", default="/dev/ttyUSB0")
@@ -4268,11 +6472,23 @@ def parse_args() -> argparse.Namespace:
                         help="Web開始ポート。使用中なら次の空きポートへ自動切替（既定8000）")
     camera_group = parser.add_mutually_exclusive_group()
     camera_group.add_argument("--color-camera", metavar="DEVICE", default=DEFAULT_COLOR_CAMERA,
-                              help=f"赤・黄・緑の検出用FPVカメラ（既定 {DEFAULT_COLOR_CAMERA}）")
+                              help=f"赤・黒・青・銀を検出するUSBカメラ（既定 {DEFAULT_COLOR_CAMERA}）")
     camera_group.add_argument("--no-color-camera", dest="color_camera", action="store_const", const=None,
                               help="カメラの映像取得と色検出を無効にする")
     parser.add_argument("--color-roi", type=float, nargs=4, default=(0, 0, 1, 1),
                         metavar=("X1", "Y1", "X2", "Y2"), help="色検出範囲を画像内の0〜1で指定")
+    parser.add_argument("--blue-coverage-threshold", type=float, default=BLUE_COVERAGE_THRESHOLD,
+                        help="青タイル候補とする画角内の青被覆率（既定0.82）")
+    parser.add_argument("--blue-candidate-mm", type=float, default=BLUE_CANDIDATE_DISTANCE_MM,
+                        help="青タイル候補に必要な連続前進距離mm（既定50.0）")
+    parser.add_argument("--red-coverage-threshold", type=float, default=RED_COVERAGE_THRESHOLD,
+                        help="赤を検出したと判定するカメラの赤被覆率（既定0.25）。連続20mmで前進を20mm延長")
+    browser_group = parser.add_mutually_exclusive_group()
+    browser_group.add_argument("--browser-display", dest="browser_display", action="store_true",
+                               default=ENABLE_BROWSER_DISPLAY,
+                               help="FastAPI Webビューア（/map.json, /color/state, /blue/state）を有効化")
+    browser_group.add_argument("--no-browser-display", dest="browser_display", action="store_false",
+                               help="Webビューアを無効化してCPU負荷を抑える")
     # Normal startup initializes motors. --view-only is retained as an explicit safe override.
     drive_group = parser.add_mutually_exclusive_group()
     drive_group.add_argument("--drive", action="store_true",
@@ -4294,7 +6510,7 @@ def parse_args() -> argparse.Namespace:
         "--turn-power",
         type=int,
         default=TURN_POWER,
-        help="旋回出力。前進の既定1200より小さい値にする（既定700）",
+        help=f"旋回出力。前進の既定{BASE_POWER * FORWARD_POWER_SCALE}より小さい値にする（既定700）",
     )
     parser.add_argument(
         "--turn-90-counts",
@@ -4341,6 +6557,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--color-roi は 0 ≤ X1 < X2 ≤ 1、0 ≤ Y1 < Y2 ≤ 1 にしてください")
     if not 1 <= args.web_port <= 65535:
         parser.error("--web-port は1〜65535にしてください")
+    if not math.isfinite(args.red_coverage_threshold) or not 0 < args.red_coverage_threshold <= 1:
+        parser.error("--red-coverage-threshold は0より大きく1以下にしてください")
     if not 0 < args.turn_power < BASE_POWER:
         parser.error(f"--turn-power は1以上{BASE_POWER - 1}以下にしてください")
     if args.turn_90_counts <= 0:

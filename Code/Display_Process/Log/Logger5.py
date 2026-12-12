@@ -8,9 +8,6 @@ from pathlib import Path
 # display_manager5.py と同じ値にすること (環境変数 DISPLAY_SOCKET_PATH で上書き可)
 SOCKET_PATH = os.environ.get("DISPLAY_SOCKET_PATH", "/tmp/display.sock")
 
-LOG_PATH = "/home/trin1/RobCup_V3/Display_Process/Log/system.log"
-
-
 # Web/LCD共有画像の保存先。RAM上の共有領域なのでSDカードに繰り返し書き込まない。
 # /tmp は systemd PrivateTmp により他プロセスから見えないことがあるため使用しない。
 LCD_MIRROR_PATH = Path(os.environ.get("LCD_MIRROR_PATH", "/dev/shm/robocup_lcd_web.png"))
@@ -52,14 +49,8 @@ def save_display_mirror(image_data: bytes) -> Path:
 
 
 def logger(tag: str, message: str) -> None:
-    """ログファイルへメッセージを書き込む。"""
-    line = f"{tag.upper()}: {message}\n"
-
-    try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line)
-    except OSError as e:
-        print(f"[ERROR] Log write failed: {e}")
+    """ログを標準出力に送る。"""
+    print(f"{tag.upper()}: {message}", flush=True)
 
 
 def send_display_image(path: str, display_seconds: float = 3) -> None:

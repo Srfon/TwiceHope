@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 
 import os
@@ -12,6 +11,7 @@ import fcntl
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 import ST7789
 from PIL import Image, ImageDraw, ImageFont
@@ -20,7 +20,11 @@ from PIL import Image, ImageDraw, ImageFont
 # 設定
 # ============================================================
 
-SYSTEM_LOG = "/home/trin1/RobCup_V3/Display_Process/Log/system.log"
+DISPLAY_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = DISPLAY_DIR.parent if DISPLAY_DIR.name == "Display_Process" else DISPLAY_DIR
+DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser().resolve()
+LOG_DIR = DATA_ROOT / "log_datafile"
+SYSTEM_LOG = LOG_DIR / "system.log"
 # 環境変数 DISPLAY_SOCKET_PATH で上書き可能 (systemd の PrivateTmp 対策で
 # /run/display/display.sock などへ移すときに使う)。Logger.py 側も同じ値にすること
 SOCKET_PATH = os.environ.get("DISPLAY_SOCKET_PATH", "/tmp/display.sock")
@@ -38,7 +42,8 @@ DISPLAY_WIDTH = 240
 DISPLAY_HEIGHT = 240
 SPI_SPEED_HZ = 20_000_000
 
-LOG_INTERVAL = 0.5
+# 青タイルの0.5秒周期点滅を取りこぼさないよう0.1秒周期でミラーPNGを監視する。
+LOG_INTERVAL = 0.1
 MAX_LOG_LINES = 8
 MAX_IMAGE_SIZE = 10_000_000
 
@@ -48,6 +53,8 @@ PANEL_PNG_DIR = Path(os.environ.get("ROBOT_PANEL_PNG_DIR", "/home/trin1/RobCup_V
 ROBOT_START_IMAGE = PANEL_PNG_DIR / "rb_start.png"
 ROBOT_END_IMAGE = PANEL_PNG_DIR / "rb_end.png"
 ROBOT_RETRY_IMAGE = PANEL_PNG_DIR / "rb_retry.png"
+BLUE_ON_IMAGE = PANEL_PNG_DIR / "blue_on.png"
+BLUE_OFF_IMAGE = PANEL_PNG_DIR / "blue_off.png"
 RETRY_SIGNAL_PATH = Path(os.environ.get(
     "ROBOT_RETRY_SIGNAL", "/dev/shm/robocup_lcd_retry.signal"))
 ROBOT_LOGO_HOLD_SECONDS = 2.0
@@ -77,19 +84,24 @@ LOG_LEVELS = ("INFO", "DEBUG", "NOTICE", "WARNING", "WARN", "ERROR", "ERR")
 
 
 # ============================================================
-# GPIO22: robot_mapping5.py が停止中だけ2秒長押しで起動
+# GPIO17: 走行プログラムが停止中だけ2秒長押しで起動（既定は5）
 # ============================================================
 ROBOT_SCRIPT = Path(os.environ.get(
-    "ROBOT_SCRIPT", "/home/trin1/RobCup_V3/sts3215/robot_mapping5_2.py"))
+    "ROBOT_SCRIPT", "/home/trin1/RobCup_V3/sts3215/robot_mapping5.py"))
 ROBOT_PYTHON = Path(os.environ.get(
     "ROBOT_PYTHON", "/home/trin1/RobCup_V3/.venv/bin/python"))
 ROBOT_ROOT = ROBOT_SCRIPT.parent.parent
 ROBOT_LOCK_FILE = Path("/tmp/robocup_robot_mapping5.lock")
-BUTTON1_PIN = 22
-# GPIO22はdisplay_managerのみが確保。起動中のロボットへ押下をUNIX datagramで転送。
+BUTTON1_PIN = 17
+BLACK_BUTTON_PIN = 27
+# GPIO17はdisplay_managerのみが確保。起動中のロボットへ押下をUNIX datagramで転送。
 ROBOT_BUTTON_SOCKET = Path(os.environ.get("ROBOT_BUTTON_SOCKET", "/dev/shm/robocup_gpio22_press.sock"))
 BUTTON_HOLD_SECONDS = 2.0
 BUTTON_POLL_SECONDS = 0.025
+BUTTON_DEBOUNCE_SECONDS = 0.05
+SHUTDOWN_HOLD_SECONDS = 5.0
+SHUTDOWN_SAMPLE_SECONDS = 0.05
+SHUTDOWN_MAX_SAMPLE_GAP_SECONDS = 0.25
 # 起動要求から実際にロックを取得するまで、ボタンの再確保を保留する
 ROBOT_BOOT_GRACE_SECONDS = 12.0
 
@@ -139,22 +151,30 @@ def _robot_is_running() -> bool:
         binary = os.path.basename(args[0]).lower()
         if not ("python" in binary or "debugpy" in binary):
             continue
-        if any(os.path.basename(arg) == ROBOT_SCRIPT.name for arg in args[1:]):
+        if any(os.path.basename(arg) in {ROBOT_SCRIPT.name, "robot_mapping5.py", "robot_mapping6.py"}
+               for arg in args[1:]):
             return True
     return False
 
 
 class IdleRobotButtonMonitor:
-    """GPIO22の唯一の所有者。停止中は長押し起動、起動中は押下イベント送信。"""
+    """GPIO17の唯一の所有者。停止中は長押し起動、起動中は押下イベント送信。"""
 
     def __init__(self, shutdown_event: threading.Event, on_state_change=None):
         self.shutdown_event = shutdown_event
         self.on_state_change = on_state_change
         self.launch_requested = threading.Event()
+        self.poweroff_requested = threading.Event()
         self.button = None
         self._press_started_at = None
         self._hold_triggered = False
         self._pressed_prev = False
+        self._red_forward_pending = False
+        self._both_pressed_since = None
+        self._black_sample_at = None
+        self._chord_seen = False
+        self._poweroff_issued = False
+        self._last_forwarded_press = None
         self._lock = threading.RLock()
         self._startup_hold_until = 0.0
         self._log_busy = False
@@ -169,17 +189,96 @@ class IdleRobotButtonMonitor:
         self._release_button()
 
     def _forward_press(self) -> None:
-        """ロボット側のGPIO22イベント受信ソケットへ1押下を配送。"""
+        """ロボット側のGPIO17イベント受信ソケットへ1押下を配送。"""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
                 client.settimeout(0.10)
                 client.sendto(b"PRESS", str(ROBOT_BUTTON_SOCKET))
         except (OSError, TimeoutError) as exc:
             # ロボットの起動直後は受信ソケットがまだ用意されない場合がある。
-            print(f"[GPIO22] ロボットへの押下転送失敗（受信待機中）: {exc}")
+            print(f"[GPIO17] ロボットへの押下転送失敗（受信待機中）: {exc}")
+
+    def _observe_button(self, pressed: bool) -> None:
+        """走行中の赤短押しは、同時押しでなかったことを確認して離した時に送る。"""
+        if pressed == self._pressed_prev:
+            return
+        self._pressed_prev = pressed
+        if pressed:
+            self._red_forward_pending = ROBOT_BUTTON_SOCKET.exists()
+            return
+        forward = self._red_forward_pending and not self._chord_seen
+        self._red_forward_pending = False
+        self._both_pressed_since = None
+        self._black_sample_at = None
+        self._chord_seen = False
+        self._poweroff_issued = False
+        if not forward or self.shutdown_event.is_set():
+            return
+        now = time.monotonic()
+        if (self._last_forwarded_press is not None
+                and now - self._last_forwarded_press < BUTTON_DEBOUNCE_SECONDS):
+            return
+        self._last_forwarded_press = now
+        self._forward_press()
+
+    def _read_black_button(self, allow_pull_up: bool) -> Optional[bool]:
+        """走行側のGPIO27を確保せずに読み取る。待機中だけプルアップを設定できる。"""
+        command = ["/usr/bin/pinctrl", "get", str(BLACK_BUTTON_PIN)]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=0.2)
+            fields = result.stdout.split()
+            if len(fields) < 5 or fields[0] != f"{BLACK_BUTTON_PIN}:" or fields[1] != "ip":
+                return None
+            if fields[2] != "pu":
+                if allow_pull_up:
+                    subprocess.run(["/usr/bin/pinctrl", "set", str(BLACK_BUTTON_PIN), "pu"],
+                                   capture_output=True, check=True, timeout=0.2)
+                return None  # 設定直後や浮いたピンの値では同時押しを判定しない。
+            return {"lo": True, "hi": False}.get(fields[4])
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _poll_shutdown_chord(self, *, allow_pull_up: bool) -> bool:
+        """赤を押している間だけ黒を確認し、両方が連続5秒の場合に一度だけ要求する。"""
+        before = self._black_sample_at
+        if before is not None and time.monotonic() - before < SHUTDOWN_SAMPLE_SECONDS:
+            return self._chord_seen
+        black_pressed = self._read_black_button(allow_pull_up)
+        now = time.monotonic()
+        self._black_sample_at = now
+        if black_pressed is not True:
+            self._both_pressed_since = None
+            return self._chord_seen
+        self._chord_seen = True
+        self.launch_requested.clear()
+        if (self._both_pressed_since is None or before is None
+                or now - before > SHUTDOWN_MAX_SAMPLE_GAP_SECONDS):
+            self._both_pressed_since = now
+        elif not self._poweroff_issued and now - self._both_pressed_since >= SHUTDOWN_HOLD_SECONDS:
+            if self.button is not None and self.button.is_pressed:
+                self._poweroff_issued = True
+                self.poweroff_requested.set()
+        return True
+
+    def _request_poweroff(self) -> None:
+        command = ["/usr/bin/systemctl", "--no-block", "poweroff"]
+        if os.geteuid() != 0:
+            command = ["/usr/bin/sudo", "-n", *command]
+        try:
+            subprocess.run(command, capture_output=True, text=True, check=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[POWEROFF] シャットダウン要求が失敗: {exc}")
+            return
+        print("[POWEROFF] 赤・黒の5秒長押しによりシャットダウン")
+        self.shutdown_event.set()
+
+    def _on_button_edge(self, button) -> None:
+        with self._lock:
+            if button is self.button:
+                self._observe_button(bool(button.is_pressed))
 
     def _poll_button(self, active: bool, allow_launch: bool) -> None:
-        """同じGPIO入力から稼働中は押下、停止中は2秒長押しを判定する。"""
+        """GPIOを定期確認し、停止中は長押しによる起動も判定する。"""
         with self._lock:
             button = self.button
             if button is None:
@@ -187,17 +286,16 @@ class IdleRobotButtonMonitor:
             try:
                 pressed = bool(button.is_pressed)
             except Exception as exc:
-                print(f"[GPIO22] ボタン読み取り失敗: {exc}")
+                print(f"[GPIO17] ボタン読み取り失敗: {exc}")
                 self._release_button()
                 return
-            rising = pressed and not self._pressed_prev
-            self._pressed_prev = pressed
+            self._observe_button(pressed)
+            if pressed and self._poll_shutdown_chord(allow_pull_up=not active and allow_launch):
+                self._press_started_at = None
+                return
             if active:
-                # display_managerがGPIOを保持したままイベントだけ送る。
                 self._press_started_at = None
                 self._hold_triggered = False
-                if rising:
-                    self._forward_press()
                 return
             if not pressed:
                 self._press_started_at = None
@@ -210,73 +308,94 @@ class IdleRobotButtonMonitor:
                 self._press_started_at = now
             elif now - self._press_started_at >= BUTTON_HOLD_SECONDS:
                 self._hold_triggered = True
-                print("[GPIO22] Button1を2秒間長押し: ロボット起動要求")
+                self._red_forward_pending = False
+                print("[GPIO17] Button1を2秒間長押し: ロボット起動要求")
                 self.launch_requested.set()
 
     def _release_button(self) -> None:
         with self._lock:
             button, self.button = self.button, None
             self._press_started_at = None
+            self._hold_triggered = False
             self._pressed_prev = False
+            self._red_forward_pending = False
+            self._both_pressed_since = None
+            self._black_sample_at = None
+            self._chord_seen = False
+            self._poweroff_issued = False
+            self._last_forwarded_press = None
         if button is not None:
             try:
                 button.close()
             except Exception as exc:
-                print(f"[GPIO22] ピン解放に失敗: {exc}")
+                print(f"[GPIO17] ピン解放に失敗: {exc}")
 
     def _acquire_button(self) -> None:
         try:
             from gpiozero import Button
-            button = Button(BUTTON1_PIN, pull_up=True, bounce_time=0.05)
+            button = Button(BUTTON1_PIN, pull_up=True, bounce_time=BUTTON_DEBOUNCE_SECONDS)
         except Exception as exc:
             if not self._log_busy:
-                print(f"[GPIO22] ボタン監視の初期化を再試行します: {exc}")
+                print(f"[GPIO17] ボタン監視の初期化を再試行します: {exc}")
                 self._log_busy = True
             return
         with self._lock:
             self.button = button
+        try:
+            button.when_pressed = self._on_button_edge
+            button.when_released = self._on_button_edge
+        except Exception as exc:
+            print(f"[GPIO17] GPIOイベントを設定できません。定期読み取りを継続: {exc}")
         self._log_busy = False
-        print("[GPIO22] GPIO22監視開始。停止中はButton1の2秒長押し、稼働中は押下転送")
+        print("[GPIO17] GPIO17監視開始。停止中はButton1の2秒長押し、稼働中は押下転送")
+        print("[POWEROFF] 赤GPIO17と黒GPIO27の同時5秒長押しを監視")
 
     def _launch_robot(self) -> bool:
         """systemd環境では別のユニットとして起動し、LCD再起動と分離する。"""
-        if not ROBOT_SCRIPT.is_file() or not ROBOT_PYTHON.is_file():
-            print(f"[GPIO22 ERROR] 起動ファイルがありません: {ROBOT_SCRIPT} / {ROBOT_PYTHON}")
+        target_script = ROBOT_SCRIPT
+        fallback_script = Path("/home/trin1/RobCup_V3/sts3215/robot_mapping5.py")
+        if not target_script.is_file() and fallback_script.is_file():
+            print(f"[GPIO17 WARN] {target_script} が見つからないため {fallback_script} を起動します")
+            target_script = fallback_script
+        if not target_script.is_file() or not ROBOT_PYTHON.is_file():
+            print(f"[GPIO17 ERROR] 起動ファイルがありません: {target_script} / {ROBOT_PYTHON}")
             return False
-        command = [str(ROBOT_PYTHON), "-u", str(ROBOT_SCRIPT), "--lcd-mode", "map"]
+        command = [str(ROBOT_PYTHON), "-u", str(target_script), "--lcd-mode", "map"]
         try:
+            child_env = {**os.environ, "ROBOCUP_DATA_ROOT": str(DATA_ROOT)}
             if os.geteuid() == 0 and shutil.which("systemd-run"):
                 unit = f"robocup-robot-button-{int(time.time())}-{os.getpid()}"
                 result = subprocess.run([
                     "systemd-run", "--quiet", f"--unit={unit}", "--collect",
                     "--property=Type=exec", "--property=Restart=no",
                     "--property=StandardInput=null", "--uid=trin1",
-                    f"--working-directory={ROBOT_ROOT}", *command,
+                    f"--working-directory={ROBOT_ROOT}",
+                    f"--setenv=ROBOT_BUTTON_SOCKET={ROBOT_BUTTON_SOCKET}",
+                    f"--setenv=ROBOCUP_DATA_ROOT={DATA_ROOT}",
+                    "--property=StandardOutput=null", "--property=StandardError=null", *command,
                 ], capture_output=True, text=True, timeout=10)
                 if result.returncode != 0:
-                    print(f"[GPIO22 ERROR] systemd-runが起動に失敗: {result.stderr.strip()}")
+                    print(f"[GPIO17 ERROR] systemd-runが起動に失敗: {result.stderr.strip()}")
                     return False
-                print(f"[GPIO22] robot_mapping5.pyを起動: systemdユニット {unit}.service")
+                print(f"[GPIO17] {target_script.name}を起動: systemdユニット {unit}.service")
                 return True
             # systemdのroot権限がない場合も稼働させる。サービス再起動時に
             # 同一cgroupの子プロセスが終了することがあるため注意。
-            logfile = ROBOT_ROOT / "robot_button_start.log"
-            with open(logfile, "ab", buffering=0) as output:
-                process = subprocess.Popen(
-                    command, cwd=str(ROBOT_ROOT), stdin=subprocess.DEVNULL,
-                    stdout=output, stderr=subprocess.STDOUT,
-                    start_new_session=True, close_fds=True,
-                )
-            print(f"[GPIO22] robot_mapping5.pyを起動 PID={process.pid}, log={logfile}")
+            process = subprocess.Popen(
+                command, cwd=str(ROBOT_ROOT), env=child_env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True,
+            )
+            print(f"[GPIO17] {target_script.name}を起動 PID={process.pid}")
             return True
         except Exception as exc:
-            print(f"[GPIO22 ERROR] ロボット起動失敗: {exc}")
+            print(f"[GPIO17 ERROR] ロボット起動失敗: {exc}")
             return False
 
     def _loop(self) -> None:
         was_running = False
         observed_running = None  # display_manager自身の再起動ではロゴを出さない
-        print("[GPIO22] 単一所有方式: 管理側がGPIO22を常時監視 / ロボットへ押下イベント送信")
+        print("[GPIO17] 単一所有方式: 管理側がGPIO17を常時監視 / ロボットへ押下イベント送信")
         while not self.shutdown_event.is_set():
             active = _robot_is_running()
             if observed_running is None:
@@ -292,16 +411,21 @@ class IdleRobotButtonMonitor:
                 self._acquire_button()
             if active:
                 if not was_running:
-                    print("[GPIO22] ロボット実行中: GPIO22の押下をロボットへ転送")
+                    print("[GPIO17] ロボット実行中: GPIO17の押下をロボットへ転送")
                 was_running = True
                 self.launch_requested.clear()
                 self._startup_hold_until = 0.0
             else:
                 if was_running:
-                    print("[GPIO22] ロボット終了: Button1の2秒長押し待機に復帰")
+                    print("[GPIO17] ロボット終了: Button1の2秒長押し待機に復帰")
                 was_running = False
             grace_active = time.monotonic() < self._startup_hold_until
             self._poll_button(active=active, allow_launch=not grace_active)
+            if self.poweroff_requested.is_set():
+                self.poweroff_requested.clear()
+                self._request_poweroff()
+                if self.shutdown_event.is_set():
+                    break
             if not active and not grace_active and self.launch_requested.is_set():
                 self.launch_requested.clear()
                 if not _robot_is_running() and self._launch_robot():
@@ -534,11 +658,18 @@ class LogDisplayManager:
         except OSError:
             self._retry_signature = None
 
-    def show_transition(self, transition: str) -> bool:
-        """ロボット起動/終了時、マップPNGより優先してロゴを2秒表示する。"""
-        path = {"start": ROBOT_START_IMAGE, "end": ROBOT_END_IMAGE, "retry": ROBOT_RETRY_IMAGE}.get(transition)
+    def show_transition(self, transition: str, hold_seconds: Optional[float] = None) -> bool:
+        """ロボット起動/終了/青タイル点滅時、マップPNGより優先して表示する。"""
+        path = {
+            "start": ROBOT_START_IMAGE,
+            "end": ROBOT_END_IMAGE,
+            "retry": ROBOT_RETRY_IMAGE,
+            "blue_on": BLUE_ON_IMAGE,
+            "blue_off": BLUE_OFF_IMAGE,
+        }.get(transition)
         if path is None:
             raise ValueError(f"不明な遷移名: {transition}")
+        duration = ROBOT_LOGO_HOLD_SECONDS if hold_seconds is None else float(hold_seconds)
         try:
             payload = path.read_bytes()
             if not 1 <= len(payload) <= MAX_IMAGE_SIZE:
@@ -546,15 +677,15 @@ class LogDisplayManager:
             if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
                 raise ValueError("PNG画像ではありません")
             with display_lock:
-                # 描画完了時を起点に2秒保持する。
+                # 描画完了時を起点に指定秒数保持する。
                 draw_image_data(payload)
                 self.stop_log.set()
-                self._overlay_until = time.monotonic() + ROBOT_LOGO_HOLD_SECONDS
+                self._overlay_until = time.monotonic() + duration
                 self._overlay_name = transition
                 self.frame_expires_at = None
                 self._mirror_last_signature = None  # ロゴ終了後は同じマップPNGでも再描画
                 self.last_signature = None
-            print(f"[ROBOT LOGO] {transition.upper()}: {path} ({ROBOT_LOGO_HOLD_SECONDS:g}秒)")
+            print(f"[ROBOT LOGO] {transition.upper()}: {path} ({duration:g}秒)")
             return True
         except (OSError, ValueError) as exc:
             print(f"[ROBOT LOGO] {transition.upper()}表示失敗: {exc}")

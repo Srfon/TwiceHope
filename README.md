@@ -54,7 +54,7 @@ TwiceHope/
 └── docs/                   # 開発資料
 ```
 
-[フォルダー構成の詳細](docs/raspi5-file-tree.md) / [システム構成・設計メモ](docs/architecture.md)
+[フォルダー構成の詳細](docs/raspi5-file-tree.md) / [システム構成・設計メモ](docs/architecture.md) / [テクニカルジャーナル](docs/technical-journal.md)
 
 ## 2027年に向けて
 

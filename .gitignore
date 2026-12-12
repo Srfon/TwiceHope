@@ -232,3 +232,7 @@ __marimo__/
 *.swo
 .DS_Store
 Display_Process/Log/*.log
+
+# Generated robot maps, camera samples and logs
+log_datafile/
+tile_datafile/

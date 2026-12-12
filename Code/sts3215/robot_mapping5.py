@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12.2"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12.3"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -1623,7 +1623,7 @@ class TileMap:
 
     def record_black_tile(self, coords: tuple[int, int], *,
                           returned_position_mm: Optional[tuple[float, float]] = None) -> None:
-        """黒を進入禁止にし、後退完了時だけ元タイル中央へ戻った座標を保存する。"""
+        """黒を進入禁止にし、後退完了時だけ区間の出発座標を復元する。"""
         with self.lock:
             if self._suspended or coords == (self.x, self.y):
                 return
@@ -1642,8 +1642,10 @@ class TileMap:
             tile.update(A=0, visited=False, camera_colors=["black"], black_tile=True)
             if returned_position_mm is not None:
                 self.position_mm[:] = returned_position_mm
-                self.partial_mm = 0.0
-                self.last_motion_source = "BLACK_RETREAT_CENTER"
+                dx, dy = self.STEPS[self.heading]
+                self.partial_mm = ((returned_position_mm[0] - self.x * RUN_DISTANCE_MM) * dx
+                                   + (returned_position_mm[1] - self.y * RUN_DISTANCE_MM) * dy)
+                self.last_motion_source = "BLACK_RETREAT_ENCODER"
             self.save()
             log_tile_event("BLACK", f"進入禁止タイルを記録: {coords}")
 
@@ -6166,30 +6168,84 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
 
 def back_out_of_black_tile(motors: Motors, lidar: MS200, stopping: threading.Event,
                            target: tuple[int, int], forward_mm: float, timeout: float) -> bool:
-    """区間の実測前進量に出発時の前後ずれを加え、元のタイル中央まで後退する。"""
+    """停止までにエンコーダーで測った前進量分だけ後退する。"""
     with tile_map.lock:
-        dx, dy = tile_map.STEPS[tile_map.heading]
-        origin_x, origin_y = tile_map._segment_origin or tile_map.position_mm
-        center_x, center_y = tile_map.x * RUN_DISTANCE_MM, tile_map.y * RUN_DISTANCE_MM
-        start_offset_mm = (origin_x - center_x) * dx + (origin_y - center_y) * dy
-        # 直線後退では横方向のずれは変わらないため、進行方向の座標だけを補正する。
-        returned_position = (origin_x - start_offset_mm * dx, origin_y - start_offset_mm * dy)
-    reverse_mm = forward_mm + start_offset_mm
-    centered = False
+        returned_position = tile_map._segment_origin or tuple(tile_map.position_mm)
+    returned = False
     try:
-        if not math.isfinite(reverse_mm) or reverse_mm < 0.0:
-            print(f"[BLACK] タイル中央までの後退距離が不正: {reverse_mm:.1f}mm")
+        if not math.isfinite(forward_mm) or forward_mm < 0.0:
+            print(f"[BLACK] エンコーダーの前進距離が不正: {forward_mm:.1f}mm")
             return False
-        print(f"[BLACK] 前タイル中央まで {reverse_mm:.1f}mm 後退 "
-              f"(前進 {forward_mm:.1f}mm、出発時の前後ずれ {start_offset_mm:+.1f}mm)")
-        centered = retreat_from_black(motors, lidar, stopping, reverse_mm, timeout)
-        return centered
+        print(f"[BLACK] 区間の実測前進量 {forward_mm:.1f}mm を後退")
+        returned = retreat_from_black(motors, lidar, stopping, forward_mm, timeout)
+        return returned
     finally:
         try:
-            tile_map.record_black_tile(target, returned_position_mm=returned_position if centered else None)
+            tile_map.record_black_tile(target, returned_position_mm=returned_position if returned else None)
         except OSError as exc:
             # 黒タイルはRAM上で登録済み。ファイル書き込み異常を走行ログに表示する。
             print(f"[BLACK] 地図ファイル保存に失敗: {exc}", flush=True)
+
+
+def log_black_recovery(lidar: MS200, view: SharedView, event: str, **details) -> None:
+    """停止時のLiDARログと走行診断ログのどちらからも後退を確認できるようにする。"""
+    _log_active_event(event, view=view, **details)
+    wall_log = vars(lidar).get("wall_observation_log")
+    if wall_log is not None:
+        wall_log.record(event, tile_map, {}, {}, **details)
+
+
+def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
+                            stopping: threading.Event, args: argparse.Namespace,
+                            target: tuple[int, int], forward_mm: float) -> bool:
+    """後退を完了してから、停止姿勢と前後位置をLiDARで確認する。"""
+    view.set_next_action(f"黒タイル検知: 実測 {forward_mm:.0f}mm 後退")
+    log_black_recovery(lidar, view, "BLACK_RETREAT_START", target=target, forward_mm=forward_mm,
+                       requested_reverse_mm=forward_mm)
+    if not back_out_of_black_tile(motors, lidar, stopping, target, forward_mm,
+                                  args.turn_timeout_seconds):
+        log_black_recovery(lidar, view, "BLACK_RETREAT_INCOMPLETE", target=target)
+        return False
+    log_black_recovery(lidar, view, "BLACK_RETREAT_COMPLETE", target=target)
+    if stopping.is_set():
+        return False
+    view.set_next_action("黒タイル後退完了・姿勢と中央を確認")
+    if not align_tile_end_unlimited(motors, lidar, view, stopping, args):
+        log_black_recovery(lidar, view, "BLACK_RECOVERY_ALIGNMENT_FAILED", target=target)
+        return False
+
+    # 後退・旋回中の点が入れ替わってから、独立した2回の前後距離を確認する。
+    interval = POINT_LIFETIME_SECONDS + 0.05
+    if stopping.wait(remaining_stop_settle(motors, interval)):
+        return False
+    first = lidar.snapshot()
+    check_lidar(lidar, first)
+    first_y, first_info = estimate_post_turn_longitudinal_center(first)
+    if stopping.wait(interval):
+        return False
+    second = lidar.snapshot()
+    check_lidar(lidar, second)
+    second_y, second_info = estimate_post_turn_longitudinal_center(second)
+    confirmed = (
+        second.timestamp - first.timestamp >= POINT_LIFETIME_SECONDS
+        and first_y is not None and second_y is not None
+        and math.isfinite(first_y) and math.isfinite(second_y)
+        and first_info.get("mode") == second_info.get("mode")
+        and abs(second_y - first_y) <= TILE_CENTER_FINE_TOLERANCE_MM
+    )
+    if not confirmed:
+        log_black_recovery(lidar, view, "BLACK_CENTER_UNCONFIRMED", target=target,
+                           first_y_mm=first_y, second_y_mm=second_y)
+        return not stopping.is_set()
+    if not adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": second_y}):
+        return not stopping.is_set()
+    if abs(second_y) >= TILE_CENTER_FINE_TOLERANCE_MM:
+        log_black_recovery(lidar, view, "BLACK_CENTER_CORRECTION_START", target=target, y_mm=second_y)
+        if not fine_center_tile_longitudinally(motors, lidar, view, stopping, args, second_y, second_info):
+            return False
+    log_black_recovery(lidar, view, "BLACK_RECOVERY_READY", target=target,
+                       initial_y_mm=second_y, estimated_y_mm=tile_map.partial_mm)
+    return not stopping.is_set()
 
 
 def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
@@ -6225,9 +6281,8 @@ def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
                 coast = (abs(signed_encoder_delta(left, previous_left))
                          + abs(signed_encoder_delta(right, previous_right))) / 2.0
                 travelled += coast * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
-                if not back_out_of_black_tile(motors, lidar, stopping, front_tile, travelled,
-                                              args.turn_timeout_seconds):
-                    raise RuntimeError("前壁接近中の黒タイルから前のタイル中央へ戻れませんでした")
+                if not recover_from_black_tile(motors, lidar, view, stopping, args, front_tile, travelled):
+                    raise RuntimeError("前壁接近中の黒タイルからの後退または補正が完了しませんでした")
                 return 0.0
             scan = lidar.snapshot()
             check_lidar(lidar, scan)
@@ -7595,16 +7650,12 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                                 + abs(signed_encoder_delta(right, previous_right))) / 2.0
                 travelled += coast_counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
                 command = f"BLACK {current_target}: RETREAT"
-                print(f"[BLACK] {current_target} を検出。前タイル中央へ後退")
-                view.set_next_action("黒タイルから前のタイル中央へ後退")
-                record_navigation("BLACK_RETREAT_START")
-                if not back_out_of_black_tile(motors, lidar, stopping, current_target, travelled,
-                                              args.turn_timeout_seconds):
+                print(f"[BLACK] {current_target} を検出。実測前進量を後退")
+                if not recover_from_black_tile(motors, lidar, view, stopping, args, current_target, travelled):
                     command = "STOP: BLACK RETREAT INCOMPLETE"
                     if not stopping.is_set():
-                        hold_for_manual_retry("黒タイルから前のタイル中央へ戻れませんでした")
+                        hold_for_manual_retry("黒タイルからの後退または補正が完了しませんでした")
                     return False
-                record_navigation("BLACK_RETREAT_COMPLETE")
                 travelled = 0.0
                 current_target = None
                 last_route = None

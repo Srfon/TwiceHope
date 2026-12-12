@@ -105,7 +105,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v10"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v11"
 ENABLE_BROWSER_DISPLAY = True   # TrueでWebブラウザ表示（http://<PiのIP>:8000/）を有効化
 FORWARD_POWER_SCALE = 1  # 前の基準速度（等倍: BASE_POWER=1200）へ戻す
 DEFAULT_COLOR_CAMERA = "/dev/video2"  # Piで確認したHD USB Cameraの映像入力
@@ -1252,7 +1252,7 @@ class TileMap:
             self._suspended = False
 
     def restore_checkpoint(self) -> bool:
-        """リトライの地図位置を最新の銀タイル、またはスタートに戻す。"""
+        """復帰先を設定し、既知の地図で選んだ次の進路の方位を記録する。"""
         with self.lock:
             has_checkpoint = bool(self.checkpoints)
             checkpoint = next(reversed(self.checkpoints)) if has_checkpoint else (0, 0)
@@ -1266,8 +1266,12 @@ class TileMap:
             plan = shortest_unvisited_plan(self)
             route = plan.path if plan is not None else shortest_return_path(self)
             reason = "UNVISITED" if plan is not None else "GOAL"
-            if route is not None and len(route) >= 2:
-                self.heading = heading_toward(checkpoint, route[1])
+            if route is None or len(route) < 2:
+                route = shortest_observation_path(self)
+                reason = "REOBSERVE"
+            next_tile = route[1] if route is not None and len(route) >= 2 else None
+            if next_tile is not None:
+                self.heading = heading_toward(checkpoint, next_tile)
             else:
                 reason = "NO_ROUTE"
             self.heading_angle_deg = self.heading * 90.0
@@ -1275,9 +1279,11 @@ class TileMap:
             self.heading_status = "CHECKPOINT_RETRY"
             self.heading_confirmation = {"source": self.last_motion_source,
                                          "position": list(checkpoint),
-                                         "direction": self.DIRECTIONS[self.heading], "reason": reason}
+                                         "direction": self.DIRECTIONS[self.heading], "reason": reason,
+                                         "next_tile": list(next_tile) if next_tile is not None else None}
             self.save(checkpoint_restore=True)
-            print(f"[CHECKPOINT] リトライ位置={checkpoint} 方位={self.DIRECTIONS[self.heading]} ({reason})")
+            print(f"[CHECKPOINT] リトライ位置={checkpoint} 方位={self.DIRECTIONS[self.heading]} "
+                  f"次のタイル={next_tile} ({reason})")
             return has_checkpoint
 
     def checkpoint_heading_matches(self, relative_walls: ObservedWalls) -> bool:
@@ -3886,7 +3892,9 @@ async function drawMap(){
  g.beginPath();g.moveTo(cx-v[0]*r*.55,cy-v[1]*r*.55);g.lineTo(tipX,tipY);
  g.moveTo(tipX-v[0]*r*.4-v[1]*r*.3,tipY-v[1]*r*.4+v[0]*r*.3);
  g.lineTo(tipX,tipY);g.lineTo(tipX-v[0]*r*.4+v[1]*r*.3,tipY-v[1]*r*.4-v[0]*r*.3);g.stroke();
- const status=p.heading_status==='CHECKPOINT_RETRY'?'車体を表示された復帰先に置き、矢印に合わせて赤で再開':`${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
+ const nextRetryTile=data.heading_confirmation?.next_tile;
+ const retryTarget=nextRetryTile?' → 次のタイル ('+nextRetryTile.join(', ')+')':'';
+ const status=p.heading_status==='CHECKPOINT_RETRY'?'復帰先に車体を置き、矢印に合わせて赤で再開'+retryTarget:`${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
  document.getElementById('pose').textContent=`(${p.x},${p.y}) ${p.heading} / ${p.angle_deg.toFixed(1)}° / ${status}`;
  mapRevision=data.revision;
  }
@@ -5123,7 +5131,8 @@ def shortest_observation_path(m: TileMap, blocked_edges: Optional[set[frozenset]
                 for d in m.DIRECTIONS:
                     dx, dy = m.DELTAS[d]
                     other = (current[0] + dx, current[1] + dy)
-                    if other not in m.visited and not tile["known"].get(d, False):
+                    if (other not in m.visited and other not in m.black_tiles
+                            and not tile["known"].get(d, False)):
                         return paths[current]
             for nxt in _map_edges(m, current, blocked_edges=blocked_edges):
                 if nxt in m.visited and nxt not in paths:
@@ -5845,7 +5854,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             travelled_mm=round(travelled, 2), turn_message=turn_message, **details)
 
     try:
-        record_navigation("RUN_CYCLE_START", restart_standby=restart_standby)
+        record_navigation("RUN_CYCLE_START", restart_standby=restart_standby,
+                          retry_plan=tile_map.heading_confirmation if restart_standby else None)
         if args.browser_display:
             server = start_web(view, args.web_port, color_camera, blue_tracker, red_tracker, wall_log)
         if args.lcd_mode != "off":

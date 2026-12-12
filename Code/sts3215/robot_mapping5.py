@@ -105,7 +105,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v11"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v12"
 ENABLE_BROWSER_DISPLAY = True   # TrueでWebブラウザ表示（http://<PiのIP>:8000/）を有効化
 FORWARD_POWER_SCALE = 1  # 前の基準速度（等倍: BASE_POWER=1200）へ戻す
 DEFAULT_COLOR_CAMERA = "/dev/video2"  # Piで確認したHD USB Cameraの映像入力
@@ -120,6 +120,8 @@ BLACK_BLUE_VETO_RATIO = 0.30
 BLACK_CONFIRM_FRAMES = 3
 BLACK_CONFIRM_SECONDS = 0.18
 BLACK_SAMPLE_MAX_GAP_SECONDS = 0.30
+BLACK_STOP_CONFIRM_WINDOW_SECONDS = 0.40
+RETRY_ROTATION_CLEARANCE_MM = 80.0  # 走行用の正面停止距離とは別の、その場旋回の近接範囲
 BLACK_AFTER_BLUE_MIN_ADVANCE_MM = 75.0
 BLACK_AFTER_BLUE_MIN_SECONDS = 0.30
 BLACK_RETREAT_POWER = 350
@@ -1218,6 +1220,7 @@ class TileMap:
         self.blue_tiles: set[tuple[int, int]] = set()
         self.silver_tiles: set[tuple[int, int]] = set()
         self.checkpoints: dict[tuple[int, int], int] = {}
+        self.retry_reference: dict[tuple[int, int], np.ndarray] = {}
         self.checkpoint_zones: dict[tuple[int, int], bool] = {}
         self.black_tiles: set[tuple[int, int]] = set()
         self.in_danger_zone = False
@@ -1285,15 +1288,6 @@ class TileMap:
             print(f"[CHECKPOINT] リトライ位置={checkpoint} 方位={self.DIRECTIONS[self.heading]} "
                   f"次のタイル={next_tile} ({reason})")
             return has_checkpoint
-
-    def checkpoint_heading_matches(self, relative_walls: ObservedWalls) -> bool:
-        """車体を地図の矢印に合わせた状態で、確認済みの壁に矛盾がないか確認。"""
-        with self.lock:
-            known = {relative: self._existing_edge(self.x, self.y, self.DIRECTIONS[(self.heading + relative) % 4])
-                     for relative in range(4)}
-            compared = [relative for relative in relative_walls.confirmed_edges if known[relative] is not None]
-            return (all(known[relative] == relative_walls[relative] for relative in compared)
-                    and (bool(compared) or all(value is None for value in known.values())))
 
     @classmethod
     def _blank_tile(cls, x: int, y: int) -> dict:
@@ -1861,7 +1855,8 @@ def tile_boundary_clearance_mm(m: TileMap, relative: int) -> float:
     return max(0.0, RUN_DISTANCE_MM / 2.0 - offset - ROBOT_RADIUS_MM) + TILE_WALL_MARGIN_MM
 
 
-def classify_scan_walls(scan: Scan, front_stop: bool = False) -> ObservedWalls:
+def classify_scan_walls(scan: Scan, front_stop: bool = False, *,
+                        retry_at_center: bool = False) -> ObservedWalls:
     """タイル境界の実測と、境界を横切った開放の実測を区別する。"""
     with tile_map.lock:
         heading = tile_map.heading
@@ -1869,6 +1864,8 @@ def classify_scan_walls(scan: Scan, front_stop: bool = False) -> ObservedWalls:
         off_x = tile_map.position_mm[0] - tile_map.x * RUN_DISTANCE_MM
         off_y = tile_map.position_mm[1] - tile_map.y * RUN_DISTANCE_MM
         turning = tile_map.heading_status == "UNCONFIRMED"
+    if retry_at_center:
+        heading, angle_error, off_x, off_y, turning = 0, 0.0, 0.0, 0.0, False
     walls = dict.fromkeys(range(4))
     if turning or not math.isfinite(angle_error) or abs(angle_error) > 20.0:
         return ObservedWalls(walls)
@@ -1933,6 +1930,121 @@ def classify_scan_walls(scan: Scan, front_stop: bool = False) -> ObservedWalls:
             walls[direction] = 0
             clear_edges.add(direction)
     return ObservedWalls(walls, clear_edges=clear_edges)
+
+
+def retry_scan_profile(scan: Scan, map_yaw_deg: float = 0.0) -> np.ndarray:
+    """地図方位に換算した距離を2度刻みで記録する。"""
+    bearing, distance = scan.points[:, :2].T
+    valid = (np.isfinite(bearing) & np.isfinite(distance)
+             & (distance >= 115.0) & (distance <= 1600.0))
+    bins = np.rint((bearing[valid] + map_yaw_deg) / 2.0).astype(int) % 180
+    distance = distance[valid]
+    profile = np.full(180, np.nan)
+    for index in np.unique(bins):
+        profile[index] = np.median(distance[bins == index])
+    return profile
+
+
+def remember_retry_scan(scan: Scan) -> None:
+    with tile_map.lock:
+        tile = (tile_map.x, tile_map.y)
+        if tile != (0, 0) and tile not in tile_map.checkpoints:
+            return
+        if tile_map.heading_status == "UNCONFIRMED":
+            return
+        offset = math.dist(tile_map.position_mm, [coordinate * RUN_DISTANCE_MM for coordinate in tile])
+        if offset <= 60.0:
+            tile_map.retry_reference[tile] = retry_scan_profile(scan, tile_map.heading_angle_deg)
+
+
+def retry_profile_heading(reference: np.ndarray, scan: Scan) -> Optional[float]:
+    """一致点が十分で、別の方位でも同じ形に見える場合を除いて採用する。"""
+    current = retry_scan_profile(scan)
+    angles = np.arange(180)
+    shifted = current[(angles[None, :] - angles[:, None]) % 180]
+    error = np.abs(shifted - reference)
+    scores = np.nansum(1.0 - np.minimum(error / 90.0, 1.0), axis=1)
+    scores /= max(np.count_nonzero(np.isfinite(reference)), np.count_nonzero(np.isfinite(current)), 1)
+    best = int(np.argmax(scores))
+    alternatives = np.abs((angles - best + 90) % 180 - 90) >= 8
+    inliers = np.flatnonzero(error[best] <= 45.0)
+    if (len(inliers) < 30 or len(np.unique(inliers // 45)) < 2 or scores[best] < 0.45
+            or scores[best] - np.max(scores[alternatives]) < 0.045):
+        return None
+    return float(best * 2)
+
+
+def retry_heading_from_scans(first: Scan, second: Scan) -> Optional[float]:
+    with tile_map.lock:
+        tile = (tile_map.x, tile_map.y)
+        reference = tile_map.retry_reference.get(tile)
+        known = [tile_map._existing_edge(*tile, direction) for direction in tile_map.DIRECTIONS]
+    if reference is not None:
+        first_yaw = retry_profile_heading(reference, first)
+        second_yaw = retry_profile_heading(reference, second)
+        if first_yaw is not None and second_yaw is not None:
+            difference = (second_yaw - first_yaw + 180.0) % 360.0 - 180.0
+            if abs(difference) <= 6.0:
+                return (first_yaw + difference / 2.0) % 360.0
+
+    # 参照がなくても四辺の実測と地図が一意に一致する場合がある。
+    a = classify_scan_walls(first, retry_at_center=True)
+    b = classify_scan_walls(second, retry_at_center=True)
+    if any(a[d] not in (0, 1) or a[d] != b[d] for d in range(4)):
+        return None
+    matches = [heading for heading in range(4) if all(
+        value is None or value == a[(direction - heading) % 4]
+        for direction, value in enumerate(known))]
+    if len(matches) != 1:
+        return None
+    angles = [measure_sidewall_parallel_unlimited(scan)[0] for scan in (first, second)]
+    if any(angle is None or not math.isfinite(angle) or abs(angle) > 5.0 for angle in angles):
+        return None
+    return float(matches[0] * 90)
+
+
+def measure_retry_pose(lidar: MS200, view, stopping: threading.Event,
+                       motors=None) -> tuple[Optional[float], Optional[Scan]]:
+    interval = POINT_LIFETIME_SECONDS + 0.05
+    wait_after_turn(lidar, view, stopping, remaining_stop_settle(motors, interval))
+    if stopping.is_set():
+        return None, None
+    first = lidar.snapshot()
+    check_lidar(lidar, first)
+    wait_after_turn(lidar, view, stopping, interval)
+    if stopping.is_set():
+        return None, None
+    second = lidar.snapshot()
+    check_lidar(lidar, second)
+    if second.timestamp - first.timestamp < POINT_LIFETIME_SECONDS:
+        return None, None
+    return retry_heading_from_scans(first, second), second
+
+
+def orient_retry(motors, lidar: MS200, view, stopping: threading.Event,
+                 args: argparse.Namespace, yaw: float, scan: Scan) -> Optional[float]:
+    """置き直した位置で旋回し、回転後の方位を再測定する。"""
+    target_yaw = tile_map.heading * 90.0
+    for attempt in range(4):
+        if stopping.is_set():
+            return None
+        rotation = (yaw - target_yaw + 180.0) % 360.0 - 180.0  # 左回りが正
+        if abs(rotation) <= 6.0:
+            return yaw
+        distance = scan.points[:, 1]
+        close = (distance > 0.0) & (distance <= RETRY_ROTATION_CLEARANCE_MM)
+        if attempt == 3 or np.count_nonzero(close) >= 3:
+            return None
+        view.set_turn_message(f"リトライ: {tile_map.DIRECTIONS[tile_map.heading]} へ旋回")
+        scale = args.turn_180_scale if abs(rotation) >= 135.0 else args.turn_90_scale
+        if correct_once_by_encoder(
+                motors, lidar, stopping, -rotation, min(ALIGNMENT_POWER, args.turn_power),
+                args.turn_90_counts * scale, args.turn_timeout_seconds) is None:
+            return None
+        yaw, scan = measure_retry_pose(lidar, view, stopping, motors)
+        if yaw is None:
+            return None
+    return None
 
 
 def remaining_stop_settle(motors, seconds: float) -> float:
@@ -3028,20 +3140,34 @@ class ColorCamera:
                     return False
                 since = last_blue + BLACK_AFTER_BLUE_MIN_SECONDS
             frames = BLACK_CONFIRM_FRAMES + int(previously_blue)
-            if len(self.history) < frames:
+            if not self.history:
                 return False
-            samples = list(self.history)[-frames:]
-            first_at, latest_at = samples[0][0], samples[-1][0]
-            return (first_at >= since
-                    and latest_at - first_at >= BLACK_CONFIRM_SECONDS
-                    and 0.0 <= time.monotonic() - latest_at <= BLACK_SAMPLE_MAX_GAP_SECONDS
-                    and all("black" in colors for _, colors in samples)
-                    and all(0.0 < right[0] - left[0] <= BLACK_SAMPLE_MAX_GAP_SECONDS
-                            for left, right in zip(samples, samples[1:])))
+            latest_at = self.history[-1][0]
+            if not 0.0 <= time.monotonic() - latest_at <= BLACK_SAMPLE_MAX_GAP_SECONDS:
+                return False
+            newer_at = latest_at
+            for count, (stamp, colors) in enumerate(reversed(self.history), start=1):
+                if stamp < since or "black" not in colors or newer_at - stamp > BLACK_SAMPLE_MAX_GAP_SECONDS:
+                    break
+                if count >= frames and latest_at - stamp >= BLACK_CONFIRM_SECONDS:
+                    return True
+                newer_at = stamp
+            return False
 
-    def arrival_colors(self, stopped_at: float, *, reached_target: bool) -> tuple[str, ...]:
-        """停止間際および停止後の一致で到着色を確定する。"""
-        cutoff = stopped_at - (0.25 if reached_target else 0.0)
+    def black_pending(self, since: float) -> bool:
+        with self.lock:
+            if not self.history:
+                return False
+            stamp, colors = self.history[-1]
+            return ("black" in colors and stamp >= since
+                    and 0.0 <= time.monotonic() - stamp <= BLACK_SAMPLE_MAX_GAP_SECONDS)
+
+    def arrival_colors(self, stopped_at: float, *, reached_target: bool,
+                       segment_started_at: Optional[float] = None) -> tuple[str, ...]:
+        """タイル到達時は停止直前に基準を満たした青も使う。"""
+        cutoff = stopped_at - (0.40 if reached_target else 0.0)
+        if segment_started_at is not None:
+            cutoff = max(cutoff, segment_started_at)
         with self.lock:
             samples = [(stamp, colors) for stamp, colors in self.history
                        if cutoff <= stamp <= stopped_at + 0.7]
@@ -3053,12 +3179,14 @@ class ColorCamera:
             for color in ("blue", "red", "silver"):
                 hits = [stamp for stamp, colors in samples if color in colors]
                 matches = color in latest or (color == "blue" and "blue" in last_colored)
+                if color == "blue" and reached_target and matches and hits:
+                    return ("blue",)
                 if matches and (sum(stamp >= stopped_at for stamp in hits) >= 2
                                 or (reached_target and len(hits) >= 2
                                     and hits[-1] >= stopped_at - 0.12)):
                     return (color,)
         return tuple(color for color in self.checkpoint_colors(stopped_at, at_tile_center=reached_target)
-                     if color != "black")
+                     if color != "black" and (color != "blue" or segment_started_at is None))
 
     def silver_at_stop(self, stopped_at: float, *, at_tile_center: bool) -> bool:
         """既存の壁観測と並行して得た、停止のすぐ前後の銀を確認する。"""
@@ -3149,6 +3277,7 @@ class ColorCamera:
                             raise RuntimeError(f"カメラ映像を取得できません ({active_dev})")
                         continue
                     failures = 0
+                    stamp = time.monotonic()
                     color, blue_ratio, red_ratio, black_ratio, detections = classify_tile_frame(
                         frame, self.roi, self.blue_threshold, self.red_threshold)
                     with self.lock:
@@ -3894,7 +4023,7 @@ async function drawMap(){
  g.lineTo(tipX,tipY);g.lineTo(tipX-v[0]*r*.4+v[1]*r*.3,tipY-v[1]*r*.4-v[0]*r*.3);g.stroke();
  const nextRetryTile=data.heading_confirmation?.next_tile;
  const retryTarget=nextRetryTile?' → 次のタイル ('+nextRetryTile.join(', ')+')':'';
- const status=p.heading_status==='CHECKPOINT_RETRY'?'復帰先に車体を置き、矢印に合わせて赤で再開'+retryTarget:`${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
+ const status=p.heading_status==='CHECKPOINT_RETRY'?'復帰先の中央に車体を置き、赤で自動旋回・再開'+retryTarget:`${p.heading_status} / tile=${data.tile_size_mm/10}cm`;
  document.getElementById('pose').textContent=`(${p.x},${p.y}) ${p.heading} / ${p.angle_deg.toFixed(1)}° / ${status}`;
  mapRevision=data.revision;
  }
@@ -5875,7 +6004,6 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 render(lidar, view, 0.0, "VIEW ONLY")
                 stopping.wait(RENDER_INTERVAL_SECONDS)
             return
-        restart_walls = {}
         while True:
             if not buttons.wait_for_start(stopping, allow_enter=not restart_standby):
                 return
@@ -5883,14 +6011,37 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 return
             if not restart_standby:
                 break
-            restart_walls = observe_tile_walls(lidar, view, stopping)
-            if stopping.is_set() or buttons.exit_requested.is_set():
+            yaw, retry_scan = measure_retry_pose(lidar, view, stopping, motors)
+            if yaw is not None and not stopping.is_set():
+                if motors is None:
+                    motors = Motors(args.motor_port, emergency=buttons.reset_requested)
+                    buttons.attach_motors(motors)
+                    motors.start()
+                try:
+                    aligned_yaw = orient_retry(motors, lidar, view, stopping, args, yaw, retry_scan)
+                except (RuntimeError, OSError) as exc:
+                    if stopping.is_set():
+                        return
+                    view.set_turn_message(f"リトライ旋回を中断: {exc}")
+                    record_navigation("RETRY_ROTATION_ERROR", error=str(exc))
+                    print(f"[CHECKPOINT] リトライ旋回を中断: {exc}", flush=True)
+                    while not stopping.is_set() and not buttons.exit_requested.is_set():
+                        stopping.wait(0.1)
+                    return
+                if aligned_yaw is not None:
+                    with tile_map.lock:
+                        tile_map.heading_angle_deg = aligned_yaw
+                        tile_map.heading_confirmation.update(
+                            placed_angle_deg=yaw, verified_angle_deg=aligned_yaw)
+                    record_navigation("RETRY_HEADING_VERIFIED", placed_angle_deg=yaw,
+                                      verified_angle_deg=aligned_yaw)
+                    break
+            if stopping.is_set():
                 return
-            if tile_map.checkpoint_heading_matches(restart_walls):
-                break
-            print("[CHECKPOINT] LiDARと記録済みの壁が不一致。車体を矢印へ向け直してください")
-            if view.image_output_enabled:
-                render(lidar, view, 0.0, "CHECKPOINT: FACE " + tile_map.DIRECTIONS[tile_map.heading])
+            message = "リトライ: LiDARで方位または旋回を確認できません。タイル中央で置き直し、赤ボタン"
+            view.set_turn_message(message)
+            record_navigation("RETRY_HEADING_BLOCKED", reason=message)
+            print(f"[CHECKPOINT] {message}", flush=True)
         start_colors = color_camera.colors_since(0.0) if color_camera and not restart_standby else ()
         if tile_map.path is None:
             destination = Path(args.map_file).expanduser()
@@ -5900,15 +6051,14 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             backup_previous_map(destination)
             tile_map.path = destination
             tile_map.save()
-        motors = Motors(args.motor_port, emergency=buttons.reset_requested)
-        buttons.attach_motors(motors)
-        motors.start()
+        if motors is None:
+            motors = Motors(args.motor_port, emergency=buttons.reset_requested)
+            buttons.attach_motors(motors)
+            motors.start()
         if stopping.is_set():
             return
         if restart_standby:
             tile_map.resume_updates()
-            if not tile_map.tiles:
-                tile_map.finish_forward(0.0, restart_walls)
             with tile_map.lock:
                 tile_map.heading_status = "CHECKPOINT_RESUMED" if checkpoint_restored else "START_RESUMED"
                 tile_map.save()
@@ -5936,6 +6086,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             initial_offsets, initial_center_info = estimate_tile_center_unlimited(initial_scan)
             if adopt_lidar_center_estimate(tile_map, initial_offsets):
                 print(f"[CENTER] START座標補正: {initial_center_info}")
+            remember_retry_scan(initial_scan)
 
         navigation_retryable = False
 
@@ -6221,7 +6372,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 last_blue_sample = blue_at
                 distance_at_blue = travelled
             moved_past_blue = travelled - distance_at_blue >= BLACK_AFTER_BLUE_MIN_ADVANCE_MM
-            if not moved_past_blue and (blue_tracker.origin_is_blue or blue_tracker.blue_candidate == current_target):
+            if not moved_past_blue and blue_tracker.origin_is_blue:
                 return None
             passed_blue_at = last_blue_sample if moved_past_blue else None
             previously_blue = current_target in tile_map.blue_tiles
@@ -6335,6 +6486,20 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 command = "STOP: FRONT WALL" if at_front_wall else "STOP: TILE CENTER"
                 if front_approach.limit_mm is not None and not at_front_wall:
                     command = "STOP: FRONT APPROACH END"
+                # 判定中の黒を、停止直後の次フレームまで待つ。確定した時点で即後退する。
+                black_recovered = handle_black_tile()
+                if color_camera and black_recovered is None and color_camera.black_pending(black_check_since):
+                    record_navigation("BLACK_CONFIRM_AT_STOP", last_blue_at=last_blue_sample,
+                                      distance_since_blue_mm=round(travelled - distance_at_blue, 1))
+                    deadline = observed_since + BLACK_STOP_CONFIRM_WINDOW_SECONDS
+                    while black_recovered is None and time.monotonic() < deadline:
+                        if stopping.wait(0.02) or not color_camera.black_pending(black_check_since):
+                            break
+                        black_recovered = handle_black_tile()
+                if black_recovered is not None:
+                    if not black_recovered:
+                        break
+                    continue
                 observe_tile_walls(lidar, view, stopping, front_stop=False, motors=motors)
                 if stopping.is_set():
                     break
@@ -6350,7 +6515,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     continue
                 target_entered = (current_target is not None and travelled >= MAP_MIN_ADVANCE_MM
                                   and travelled >= distance_to_next_center(tile_map, current_target) - RUN_DISTANCE_MM / 2.0)
-                colors = (color_camera.arrival_colors(observed_since, reached_target=target_entered)
+                colors = (color_camera.arrival_colors(
+                    observed_since, reached_target=target_entered, segment_started_at=black_check_since)
                           if color_camera else ())
                 # この停止点の地図座標を先に確定し、壁は更新後の姿勢で再観測する。
                 tile_map.finish_forward(travelled, {}, lidar_distance, camera_colors=colors)
@@ -6360,9 +6526,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 map_processing_done = time.monotonic()
                 alignment_done = map_processing_done
                 center_reached_for_blue = bool(
-                    at_target or (at_front_wall and current_target is not None
-                                  and (tile_map.x, tile_map.y) == current_target)
+                    at_target or ("blue" in colors and (tile_map.x, tile_map.y) == current_target)
                 )
+                blue_seen_at = color_camera.latest_blue_at() if color_camera else None
                 if (not colors or "blue" in colors) and blue_tracker.verify_at_tile_stop(
                     arrived_tile=(tile_map.x, tile_map.y),
                     heading=tile_map.DIRECTIONS[tile_map.heading],
@@ -6394,9 +6560,15 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         record_navigation("BLUE_HOLD_INTERRUPTED")
                         break
                     record_navigation("BLUE_HOLD_COMPLETE")
+                elif blue_seen_at is not None and blue_seen_at >= max(black_check_since, observed_since - 0.4):
+                    record_navigation("BLUE_HOLD_NOT_STARTED", target_entered=target_entered,
+                                      arrived_tile=(tile_map.x, tile_map.y), colors=colors,
+                                      reason=blue_tracker.last_stop_reason)
                 print(f"[NAV] STOP at {tile_map.x},{tile_map.y} after {travelled:.1f}mm")
                 # マップは停止時だけ更新。角度補正はその後の独立した
                 # 全距離LiDAR測定で行い、走行中の制御には一切混ぜない。
+                if "silver" in colors:
+                    remember_retry_scan(lidar.snapshot())
                 if travelled >= MAP_MIN_ADVANCE_MM:
                     if not align_tile_end_unlimited(motors, lidar, view, stopping, args):
                         break
@@ -6412,6 +6584,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         print(f"[CENTER] 位置推定を修正: {center_info}")
                     else:
                         print(f"[CENTER] 壁不足/不整合。エンコーダ位置維持: {center_info}")
+                if "silver" in colors:
+                    remember_retry_scan(lidar.snapshot())
                 center_processing_done = time.monotonic()
                 # タイル境界を越えただけで中心到達とみなさない。バンプ空転で
                 # LiDAR実移動が不足したときは、同じ目標中心まで低速で補完する。

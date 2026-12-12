@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12 BLUE"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -2612,6 +2612,7 @@ def annotate_color_frame(
     blue_ratio: Optional[float] = None,
     red_ratio: Optional[float] = None,
     red_threshold: float = RED_COVERAGE_THRESHOLD,
+    blue_threshold: float = BLUE_COVERAGE_THRESHOLD,
 ) -> np.ndarray:
     image = frame.copy()
     for d in results:
@@ -2623,11 +2624,11 @@ def annotate_color_frame(
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, COLOR_BGR.get(color, (255, 180, 0)), 2)
     if blue_ratio is not None:
         pct = blue_ratio * 100.0
-        active = blue_ratio >= BLUE_COVERAGE_THRESHOLD
+        active = blue_ratio >= blue_threshold
         badge_color = (230, 95, 15) if active else (70, 70, 70)
         cv2.rectangle(image, (8, 8), (275, 40), badge_color, -1)
         cv2.rectangle(image, (8, 8), (275, 40), (255, 255, 255), 1)
-        status = "BLUE>=82% OK" if active else "BLUE"
+        status = f"BLUE>={blue_threshold * 100:g}% OK" if active else "BLUE"
         cv2.putText(image, f"{status}: {pct:.1f}%", (16, 31),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
     if red_ratio is not None:
@@ -3350,6 +3351,17 @@ class ColorCamera:
         with self.lock:
             return self.last_blue_tile_at
 
+    def recent_blue_at(self, since: float) -> Optional[float]:
+        """Web表示と同じフレームの確定色を使う。無色の一時的な露出落ちだけは許す。"""
+        cutoff = max(since, time.monotonic() - BLUE_SENSOR_MAX_AGE_SECONDS)
+        with self.lock:
+            for stamp, colors in reversed(self.history):
+                if stamp < cutoff:
+                    break
+                if colors:
+                    return stamp if "blue" in colors else None
+        return None
+
     def black_seen_since(self, since: float, *, passed_blue_at: Optional[float] = None,
                          previously_blue: bool = False) -> bool:
         """新鮮な黒の連続観測を確認し、通過していない青を優先する。"""
@@ -3512,7 +3524,8 @@ class ColorCamera:
                     if ENABLE_BROWSER_DISPLAY:
                         marked = annotate_color_frame(frame, detections, stable,
                                                       blue_ratio=blue_ratio, red_ratio=red_ratio,
-                                                      red_threshold=self.red_threshold)
+                                                      red_threshold=self.red_threshold,
+                                                      blue_threshold=self.blue_threshold)
                         ok, jpeg = cv2.imencode(".jpg", marked, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
                         preview = jpeg.tobytes() if ok else None
                     with self.lock:
@@ -6951,6 +6964,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
     last_route: Optional[tuple[tuple[int, int], ...]] = None
     current_target: Optional[tuple[int, int]] = None
     target_mm = RUN_DISTANCE_MM
+    blue_entry_mm = math.inf
+    last_held_blue_tile: Optional[tuple[int, int]] = None
     travelled = 0.0
     total_travelled = 0.0
     segment_no = 0
@@ -7160,7 +7175,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
 
         def next_step() -> bool:
             """停止位置で再観測して経路を決定。障害物なら別候補へ再探索。"""
-            nonlocal returning, last_route, current_target, target_mm
+            nonlocal returning, last_route, current_target, target_mm, blue_entry_mm, last_held_blue_tile
             nonlocal travelled, previous_left, previous_right, segment_start_scan
             nonlocal last_control, last_render, segment_no, command, side_filter
             nonlocal wall_clearance, left_clearance, right_clearance, left_ahead, right_ahead
@@ -7459,6 +7474,11 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     tile_map.DIRECTIONS[tile_map.heading],
                 )
                 red_tracker.begin_segment()
+                blue_entry_mm = max(MAP_MIN_ADVANCE_MM, target_mm - RUN_DISTANCE_MM / 2.0)
+                if blue_tracker.origin_is_blue:
+                    blue_entry_mm = max(blue_entry_mm, blue_tracker.departure_ignore_mm)
+                if last_held_blue_tile not in ((tile_map.x, tile_map.y), current_target):
+                    last_held_blue_tile = None
                 segment_start_scan = lidar.snapshot()
                 previous_left, previous_right = motors.encoder_pair()
                 side_filter = SideWallFilter()
@@ -7643,7 +7663,12 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             at_front_wall = wall_clearance is not None and wall_clearance <= args.stop_command_cm * 10.0
             at_target = front_approach.distance_stop(
                 travelled, target_mm, wall_clearance, args.stop_command_cm * 10.0)
-            if at_front_wall or at_target:
+            # 青を確認した区間では、目標タイルに入った時点で停止する。
+            # タイル中央までの残距離や壁の再観測時間で青フレームを失わないようにする。
+            blue_at_entry = (color_camera.recent_blue_at(black_check_since)
+                             if color_camera is not None and current_target != last_held_blue_tile
+                             and travelled >= blue_entry_mm else None)
+            if at_front_wall or at_target or blue_at_entry is not None:
                 tile_processing_started = time.monotonic()
                 motors.stop(force=True)
                 view.set_next_action("停止・周囲確認中")
@@ -7657,7 +7682,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                                   math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
                 previous_left, previous_right = final_left, final_right
                 command = "STOP: FRONT WALL" if at_front_wall else "STOP: TILE CENTER"
-                if front_approach.limit_mm is not None and not at_front_wall:
+                if blue_at_entry is not None:
+                    command = "STOP: BLUE TILE ENTRY"
+                elif front_approach.limit_mm is not None and not at_front_wall:
                     command = "STOP: FRONT APPROACH END"
                 # 判定中の黒を、停止直後の次フレームまで待つ。確定した時点で即後退する。
                 black_recovered = handle_black_tile()
@@ -7687,11 +7714,11 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     if not black_recovered:
                         break
                     continue
-                target_entered = (current_target is not None and travelled >= MAP_MIN_ADVANCE_MM
-                                  and travelled >= distance_to_next_center(tile_map, current_target) - RUN_DISTANCE_MM / 2.0)
-                colors = (color_camera.arrival_colors(
-                    observed_since, reached_target=target_entered, segment_started_at=black_check_since)
-                          if color_camera else ())
+                target_entered = current_target is not None and travelled >= blue_entry_mm
+                colors = (("blue",) if blue_at_entry is not None else
+                          color_camera.arrival_colors(
+                              observed_since, reached_target=target_entered, segment_started_at=black_check_since)
+                          if color_camera is not None else ())
                 # この停止点の地図座標を先に確定し、壁は更新後の姿勢で再観測する。
                 tile_map.finish_forward(travelled, {}, lidar_distance, camera_colors=colors)
                 walls = observe_tile_walls(lidar, view, stopping, motors=motors)
@@ -7718,30 +7745,32 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     observed_walls=dict(walls),
                     observed_confirmed=sorted(getattr(walls, "confirmed_edges", ())),
                 )
-                center_reached_for_blue = bool(
-                    at_target or ("blue" in colors and (tile_map.x, tile_map.y) == current_target)
-                )
-                blue_seen_at = color_camera.latest_blue_at() if color_camera else None
-                if (not colors or "blue" in colors) and blue_tracker.verify_at_tile_stop(
-                    arrived_tile=(tile_map.x, tile_map.y),
-                    heading=tile_map.DIRECTIONS[tile_map.heading],
-                    travelled_mm=travelled,
-                    partial_mm=tile_map.partial_mm,
-                    center_reached=center_reached_for_blue,
-                    motor_state="STOPPED",
-                    confirmed_by_camera="blue" in colors,
-                ):
-                    tile_map.mark_blue_tile(
-                        tile_map.x,
-                        tile_map.y,
-                        event_id=blue_tracker.active_event_id,
-                    )
-                    command = f"BLUE TILE ({tile_map.x},{tile_map.y}): HOLD 5.0s"
+                mapped_tile = (tile_map.x, tile_map.y)
+                camera_confirmed = target_entered and "blue" in colors
+                # LiDARの座標補正が境界をまたいでも、到達時の青で停止する。
+                # 地図の色は補正後の座標が目標タイルと一致した場合に確定する。
+                hold_tile = current_target if camera_confirmed else mapped_tile
+                if hold_tile == last_held_blue_tile and camera_confirmed and hold_tile == mapped_tile:
+                    tile_map.mark_blue_tile(*hold_tile)
+                if (hold_tile != last_held_blue_tile and (not colors or "blue" in colors)
+                        and blue_tracker.verify_at_tile_stop(
+                            arrived_tile=hold_tile,
+                            heading=tile_map.DIRECTIONS[tile_map.heading],
+                            travelled_mm=travelled,
+                            partial_mm=tile_map.partial_mm,
+                            center_reached=camera_confirmed or at_target,
+                            motor_state="STOPPED",
+                            confirmed_by_camera=camera_confirmed,
+                        )):
+                    if hold_tile == mapped_tile:
+                        tile_map.mark_blue_tile(*hold_tile, event_id=blue_tracker.active_event_id)
+                    command = f"BLUE TILE {hold_tile}: HOLD 5.0s"
                     view.set_next_action("青タイル5秒停止")
-                    record_navigation("BLUE_HOLD_START")
+                    record_navigation("BLUE_HOLD_START", blue_at_entry=blue_at_entry,
+                                      hold_tile=hold_tile, mapped_tile=mapped_tile)
                     if not execute_blue_tile_hold(
                         tracker=blue_tracker,
-                        tile=(tile_map.x, tile_map.y),
+                        tile=hold_tile,
                         heading=tile_map.DIRECTIONS[tile_map.heading],
                         motors=motors,
                         view=view,
@@ -7753,11 +7782,14 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     ):
                         record_navigation("BLUE_HOLD_INTERRUPTED")
                         break
+                    last_held_blue_tile = hold_tile
                     record_navigation("BLUE_HOLD_COMPLETE")
-                elif blue_seen_at is not None and blue_seen_at >= max(black_check_since, observed_since - 0.4):
-                    record_navigation("BLUE_HOLD_NOT_STARTED", target_entered=target_entered,
-                                      arrived_tile=(tile_map.x, tile_map.y), colors=colors,
-                                      reason=blue_tracker.last_stop_reason)
+                elif color_camera is not None:
+                    blue_seen_at = color_camera.latest_blue_at()
+                    if blue_seen_at is not None and blue_seen_at >= max(black_check_since, observed_since - 0.4):
+                        record_navigation("BLUE_HOLD_NOT_STARTED", target_entered=target_entered,
+                                          arrived_tile=mapped_tile, colors=colors,
+                                          reason=blue_tracker.last_stop_reason)
                 if "silver" in colors:
                     remember_retry_scan(lidar.snapshot())
                 # マップは停止時だけ更新。角度補正はその後の独立した
@@ -7835,6 +7867,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             front_approach = FrontWallApproach()
                             tile_map.begin_forward_segment()
                             red_tracker.begin_segment()
+                            blue_entry_mm = MAP_MIN_ADVANCE_MM
                             segment_start_scan = fresh
                             previous_left, previous_right = motors.encoder_pair()
                             side_filter = SideWallFilter()

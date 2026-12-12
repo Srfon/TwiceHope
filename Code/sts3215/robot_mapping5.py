@@ -6157,6 +6157,7 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
             check_lidar(lidar, scan)
             if raw_corridor_has_obstacle(scan, 180.0, ROBOT_RADIUS_MM + BLACK_RETREAT_REAR_CLEARANCE_MM):
                 print("[BLACK] 後方に障害物。後退を中断")
+                log_black_recovery(lidar, None, "BLACK_RETREAT_REAR_OBSTACLE", remaining_mm=remaining)
                 return False
             motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER)
             if stopping.wait(CONTROL_INTERVAL_SECONDS):
@@ -6173,6 +6174,7 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
                 last_progress_at = now
             elif now - last_progress_at >= BLACK_RETREAT_STALL_SECONDS:
                 print(f"[BLACK] 後退のエンコーダー値が変化しないため停止: 残り{remaining:.1f}mm")
+                log_black_recovery(lidar, None, "BLACK_RETREAT_NO_ENCODER_PROGRESS", remaining_mm=remaining)
                 return False
             previous_left, previous_right = left, right
         print(f"[BLACK] 後退を中断: 残り{max(0, remaining):.1f}mm")
@@ -6283,7 +6285,7 @@ def back_out_of_black_tile(motors: Motors, lidar: MS200, stopping: threading.Eve
             print(f"[BLACK] 地図ファイル保存に失敗: {exc}", flush=True)
 
 
-def log_black_recovery(lidar: MS200, view: SharedView, event: str, **details) -> None:
+def log_black_recovery(lidar: MS200, view: Optional[SharedView], event: str, **details) -> None:
     """停止時のLiDARログと走行診断ログのどちらからも後退を確認できるようにする。"""
     _log_active_event(event, view=view, **details)
     wall_log = vars(lidar).get("wall_observation_log")
@@ -6296,6 +6298,7 @@ def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
                             target: tuple[int, int], forward_mm: float) -> bool:
     """直前タイルの中央点群と一致するまで、後退と停止照合を繰り返す。"""
     with tile_map.lock:
+        origin_position = tile_map._segment_origin or tuple(tile_map.position_mm)
         reference = tile_map.black_center_reference
         if reference is not None and reference[0] != (tile_map.x, tile_map.y):
             reference = None
@@ -6320,6 +6323,24 @@ def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
     previous_y = None
     for attempt in range(BLACK_CENTER_MAX_STEPS + 1):
         matched = black_center_measurement(lidar, motors, stopping, reference)
+        if matched is None and not stopping.is_set():
+            matched = black_center_measurement(lidar, motors, stopping, reference)
+        if matched is None and attempt == 0 and not stopping.is_set():
+            # 最初の照合位置で特徴を拾えない場合は、取り置いた距離だけ戻して再照合。
+            # エンコーダーで測った前進量を超える後退は、LiDARが位置を確認してから行う。
+            reserved_mm = min(forward_mm, reserve)
+            if reserved_mm > 0.0:
+                view.set_next_action("黒タイル後退: 出発位置まで戻して再照合")
+                log_black_recovery(lidar, view, "BLACK_CENTER_ENCODER_FALLBACK", target=target,
+                                   extra_reverse_mm=reserved_mm)
+                if not retreat_from_black(motors, lidar, stopping, reserved_mm, args.turn_timeout_seconds):
+                    log_black_recovery(lidar, view, "BLACK_RETREAT_INCOMPLETE", target=target)
+                    return False
+                try:
+                    tile_map.record_black_tile(target, returned_position_mm=origin_position)
+                except OSError as exc:
+                    print(f"[BLACK] 地図ファイル保存に失敗: {exc}", flush=True)
+                matched = black_center_measurement(lidar, motors, stopping, reference)
         if matched is None or stopping.is_set():
             log_black_recovery(lidar, view, "BLACK_CENTER_UNCONFIRMED", target=target)
             return False

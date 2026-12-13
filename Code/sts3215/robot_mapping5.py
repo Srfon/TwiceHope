@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.5"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.6"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -5235,6 +5235,32 @@ def forward_wall_angle(scan: Scan, fallback: Optional[tuple] = None) -> tuple[Op
     return fallback if fallback is not None else measure_sidewall_parallel_unlimited(scan)
 
 
+def transverse_wall_pair_angle(scan: Scan) -> Optional[float]:
+    """車体の前後で中央を横切る壁が同じ傾きの場合に方位を求める。"""
+    center = SOURCE_SIZE // 2
+    mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
+    front, rear = [], []
+    for x1, y1, x2, y2 in pipeline_for_scan(scan).lines:
+        left, right = sorted((x1, x2))
+        if min(center - left, right - center) * mm_per_pixel < 40.0:
+            continue
+        slope = (y2 - y1) / (x2 - x1)
+        angle = math.degrees(math.atan(slope))
+        y_at_center = y1 + (center - x1) * slope
+        depth = (center - y_at_center) * mm_per_pixel
+        if abs(angle) > 20.0 or not 115.0 <= abs(depth) <= 800.0:
+            continue
+        (front if depth > 0 else rear).append((abs(depth), angle))
+
+    if not front or not rear:
+        return None
+    front_angle = min(front)[1]
+    rear_angle = min(rear)[1]
+    if abs(front_angle - rear_angle) > FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG:
+        return None
+    return (front_angle + rear_angle) / 2.0
+
+
 def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], dict]:
     """全距離の生LiDAR点群から側壁の角度を求める（Hough直線数に依存しない）。
 
@@ -5855,6 +5881,7 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
         if stopping.is_set():
             return False
         angles = []
+        sampled_scans = []
         last_diagnostic = {}
         front_close = False
         for sample_index in range(2):
@@ -5876,11 +5903,24 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
                     return True
             angle, last_diagnostic = (forward_wall_angle(scan) if forward_pause
                                       else measure_sidewall_parallel_unlimited(scan))
-            if angle is not None:
+            if angle is not None and math.isfinite(angle):
                 angles.append(angle)
+            if forward_pause:
+                sampled_scans.append(scan)
             if sample_index == 0:
-                stopping.wait(0.10)
-        if len(angles) < 2 or abs(angles[0] - angles[1]) > FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG:
+                stopping.wait(POINT_LIFETIME_SECONDS + 0.05 if forward_pause else 0.10)
+        side_confirmed = (len(angles) == 2
+                          and abs(angles[0] - angles[1]) <= FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG)
+        if (forward_pause and not front_close
+                and (not side_confirmed or abs(sum(angles) / 2.0) > tolerance_deg)
+                and sampled_scans[1].timestamp - sampled_scans[0].timestamp >= POINT_LIFETIME_SECONDS):
+            transverse = [transverse_wall_pair_angle(scan) for scan in sampled_scans]
+            if (all(value is not None and abs(value) <= tolerance_deg for value in transverse)
+                    and abs(transverse[0] - transverse[1]) <= FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG):
+                last_diagnostic = {"source": "FRONT_REAR_HOUGH_PAIR", "angles_deg": transverse}
+                angles = transverse
+                side_confirmed = True
+        if not side_confirmed:
             print(f"[{label}] 有効な角度測定が不十分: {last_diagnostic}")
             if forward_pause and attempt < TILE_PARALLEL_RETRIES:
                 view.set_turn_message(f"{label}: 停止中に側壁を再測定 ({attempt + 1}/{TILE_PARALLEL_RETRIES})")
@@ -8223,10 +8263,11 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     if not align_sidewalls_unlimited(motors, lidar, view, stopping, args, phase="FORWARD"):
                         command = "STOP: FORWARD ALIGN UNCONFIRMED"
                         view.set_next_action("姿勢補正を確認できないため停止")
-                        run_logger.log("FORWARD_ALIGN_ERROR", scan=lidar.snapshot(), include_all_tiles=True, view=view)
+                        run_logger.log("FORWARD_ALIGN_ERROR", scan=lidar.snapshot(), include_all_tiles=True, view=view,
+                                       segment_no=segment_no, travelled_mm=travelled, current_target=current_target,
+                                       trigger_angle_deg=wall_angle)
                         record_navigation("FORWARD_ALIGN_ERROR", trigger_angle_deg=wall_angle)
-                        navigation_retryable = False
-                        wait_for_route()
+                        hold_for_manual_retry("姿勢補正を確認できないため停止")
                         break
                     # 旋回で増えたエンコーダー値を前進量に含めない。
                     previous_left, previous_right = motors.encoder_pair()
@@ -8237,6 +8278,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     last_control = time.monotonic()
                     forward_progress_at, forward_progress_mm = last_control, travelled
                     command = f"FORWARD ALIGN: RESUME S{segment_no}"
+                    run_logger.log("FORWARD_ALIGN_RESUME", view=view, segment_no=segment_no,
+                                   travelled_mm=travelled, heading_confirmation=tile_map.heading_confirmation)
+                    record_navigation("FORWARD_ALIGN_RESUME", heading_confirmation=tile_map.heading_confirmation)
                     remaining_mm = max(0.0, target_mm - travelled)
                     view.set_next_action(
                         f"前進 残{remaining_mm / 10.0:.1f}cm ({remaining_mm:.0f}mm / 目標{target_mm:.0f}mm)"

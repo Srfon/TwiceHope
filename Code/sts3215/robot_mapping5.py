@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.3"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -118,8 +118,8 @@ MAP_WALL_MAX_POINT_GAP_MM = 38.0
 MAP_OPEN_CENTER_HALF_WIDTH_MM = 60.0
 MAP_NEAR_DIAGONAL_REFLECTION_MM = 235.0
 MAP_NEAR_DIAGONAL_REFLECTION_INTENSITY = 35.0
-BLACK_COVERAGE_THRESHOLD = 0.90
-BLACK_NEUTRAL_COVERAGE_THRESHOLD = 0.84
+BLACK_COVERAGE_THRESHOLD = 0.88
+BLACK_NEUTRAL_COVERAGE_THRESHOLD = 0.82
 BLACK_MAX_VALUE = 75
 BLACK_MAX_CHANNEL_SPREAD = 10
 BLACK_MIN_MEDIAN_VALUE = 6
@@ -1764,14 +1764,15 @@ class TileMap:
             self._segment_origin = tuple(self.position_mm)
             self._segment_entered_tiles.clear()
 
+    def _forward_position(self, displacement_mm: float) -> tuple[float, float]:
+        origin = self._segment_origin or self.position_mm
+        dx, dy = self.STEPS[self.heading]
+        return origin[0] + dx * displacement_mm, origin[1] + dy * displacement_mm
+
     def _set_forward_pose(self, displacement_mm: float, motion_source: str) -> None:
         """区間起点からの絶対移動量で位置を再計算し、二重加算を防ぐ。"""
-        origin = self._segment_origin
-        if origin is None:
-            origin = tuple(self.position_mm)
         dx, dy = self.STEPS[self.heading]
-        target_x = origin[0] + dx * displacement_mm
-        target_y = origin[1] + dy * displacement_mm
+        target_x, target_y = self._forward_position(displacement_mm)
         desired_x = math.floor(target_x / RUN_DISTANCE_MM + 0.5)
         desired_y = math.floor(target_y / RUN_DISTANCE_MM + 0.5)
         direction = self.DIRECTIONS[self.heading]
@@ -1831,20 +1832,24 @@ class TileMap:
 
     def finish_forward(self, distance_mm: float, relative_walls: dict,
                        lidar_distance_mm: Optional[float] = None,
-                       camera_colors: tuple[str, ...] = ()) -> None:
+                       camera_colors: tuple[str, ...] = (), *,
+                       expected_target: Optional[tuple[int, int]] = None,
+                       require_target: bool = False) -> bool:
         with self.lock:
             if self._suspended:
-                return
+                return False
             # 停止後だけ呼ばれる。初期位置の観測は0mmでも一度作成する。
             # 5cm未満では座標を維持し、独立観測で一致した壁だけを反映する。
             initial_zero_observation = not self.tiles and distance_mm == 0.0
             if distance_mm < MAP_MIN_ADVANCE_MM and not initial_zero_observation:
+                if require_target:
+                    return False
                 self._record_confirmed_walls(relative_walls)
                 if "silver" in camera_colors and self._record_silver_checkpoint((self.x, self.y)):
                     self.save()
                 self._segment_origin = None
                 self._segment_entered_tiles.clear()
-                return
+                return True
             use_lidar = lidar_distance_mm is not None
             if (use_lidar and not ENABLE_EXPERIMENTAL_BUMP_RECOVERY
                     and (not math.isfinite(lidar_distance_mm)
@@ -1854,6 +1859,13 @@ class TileMap:
                 use_lidar = False
             displacement = lidar_distance_mm if use_lidar else distance_mm
             origin_tile = (self.x, self.y)
+            if expected_target is not None:
+                projected = tuple(math.floor(v / RUN_DISTANCE_MM + 0.5)
+                                  for v in self._forward_position(displacement))
+                if projected not in (origin_tile, expected_target) or (require_target and projected != expected_target):
+                    print(f"[MAP POSE CONFLICT] origin={origin_tile}, measured={projected}, "
+                          f"expected={expected_target}, distance={displacement:.1f}mm")
+                    return False
             self._set_forward_pose(displacement,
                                    "LIDAR" if use_lidar else "ENCODER")
             destination_tile = (self.x, self.y)
@@ -1890,6 +1902,7 @@ class TileMap:
             print(f"MAP STOP: ({self.x},{self.y}) heading={self.DIRECTIONS[self.heading]} "
                   f"travelled={distance_mm / 10:.1f} cm "
                    f"partial={self.partial_mm:.1f} mm (preserve known map)")
+            return True
 
     def turn(self, direction: str, angle_deg: int, measured_deg: Optional[float] = None, *,
              verified_residual: Optional[float] = None) -> None:
@@ -5696,6 +5709,8 @@ def adopt_lidar_center_estimate(m: TileMap, offsets: dict[str, Optional[float]],
         old_front = ((m.position_mm[0] - cx) * local_front[0]
                      + (m.position_mm[1] - cy) * local_front[1])
         new_front = float(y) if y is not None else old_front
+        if not math.isfinite(new_front) or abs(new_front) >= RUN_DISTANCE_MM / 2.0:
+            return False
         # 左右方向は常に0(無視)とし、現在進行方向の前後ずれのみを保持する。
         m.position_mm[0] = cx + local_front[0] * new_front
         m.position_mm[1] = cy + local_front[1] * new_front
@@ -5720,7 +5735,7 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
     for attempt in range(TILE_CENTER_FINE_MAX_PASSES):
         if stopping.is_set():
             return False
-        if abs(y_offset) < TILE_CENTER_FINE_TOLERANCE_MM:
+        if abs(y_offset) <= TILE_CENTER_FINE_TOLERANCE_MM:
             return True
         direction_sign = 1 if y_offset < 0.0 else -1
         move_mm = min(abs(y_offset), TILE_CENTER_FINE_MAX_STEP_MM)
@@ -5731,11 +5746,11 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
             if ((front_clear is not None and front_clear <= stop_mm)
                     or raw_corridor_has_obstacle(check_scan, 0.0, ROBOT_RADIUS_MM + stop_mm)):
                 print(f"[TILE CENTER FINE] 前壁近接のため前進微調整を中止 (front={front_clear}mm)")
-                return True
+                return False
         else:
             if raw_corridor_has_obstacle(check_scan, 180.0, ROBOT_RADIUS_MM + stop_mm):
                 print("[TILE CENTER FINE] 後壁近接のため後退微調整を中止")
-                return True
+                return False
         action_word = "前進" if direction_sign > 0 else "後退"
         view.set_next_action(f"中心微調整 {action_word} {move_mm / 10.0:.1f}cm ({move_mm:.0f}mm)")
         print(f"[TILE CENTER FINE] pass={attempt + 1}: ずれ={y_offset:+.1f}mm ({info.get('mode')}) "
@@ -5788,18 +5803,25 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
             return False
         after_scan = lidar.snapshot()
         check_lidar(lidar, after_scan)
+        left, right = motors.encoder_pair()
+        coast = (abs(signed_encoder_delta(left, prev_left))
+                 + abs(signed_encoder_delta(right, prev_right))) / 2.0
+        moved_mm += coast * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+        encoder_y = y_offset + direction_sign * moved_mm
         new_y, new_info = estimate_post_turn_longitudinal_center(after_scan)
-        if new_y is not None:
-            adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": new_y})
-            print(f"[TILE CENTER FINE] 補正後測定: {y_offset:+.1f}mm -> {new_y:+.1f}mm "
-                  f"(実移動={moved_mm:.1f}mm, mode={new_info.get('mode')})")
-            if aborted_by_wall or abs(new_y) >= abs(y_offset) - 3.0:
-                return True
-            y_offset, info = new_y, new_info
-        else:
-            print(f"[TILE CENTER FINE] 補正後の前後壁未検出 (実移動={moved_mm:.1f}mm): {new_info}")
+        if (new_y is None or not math.isfinite(new_y)
+                or abs(new_y - encoder_y) > 2 * TILE_CENTER_FINE_TOLERANCE_MM):
+            new_y, new_info = encoder_y, {"mode": "center_correction_encoder"}
+        if not adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": new_y}):
+            return False
+        print(f"[TILE CENTER FINE] 補正後: {y_offset:+.1f}mm -> {new_y:+.1f}mm "
+              f"(実移動={moved_mm:.1f}mm, mode={new_info.get('mode')})")
+        if abs(new_y) <= TILE_CENTER_FINE_TOLERANCE_MM:
             return True
-    return True
+        if aborted_by_wall or abs(new_y) >= abs(y_offset) - 3.0:
+            return False
+        y_offset, info = new_y, new_info
+    return False
 
 
 def next_heading_lateral_offset_mm(m: TileMap, heading: int) -> float:
@@ -7285,6 +7307,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             view.set_next_action(f"{retry_label}の中央に置き、赤ボタンで自動旋回")
         else:
             view.set_next_action("スタート待機（赤ボタンで開始）")
+        if view.image_output_enabled and not stopping.is_set():
+            render(lidar, view, 0.0, "STANDBY: RED BUTTON")
         while True:
             if not buttons.wait_for_start(stopping, allow_enter=not restart_standby):
                 return
@@ -7954,7 +7978,15 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                                       center_mm=blue_center_mm)
                     lidar_distance = None
                 # この停止点の地図座標を先に確定し、壁は更新後の姿勢で再観測する。
-                tile_map.finish_forward(travelled, {}, lidar_distance, camera_colors=colors)
+                if not tile_map.finish_forward(
+                        travelled, {}, lidar_distance, camera_colors=colors,
+                        expected_target=current_target, require_target=at_target and not at_front_wall):
+                    if not stopping.is_set():
+                        command = "STOP: TILE POSITION CONFLICT"
+                        record_navigation("TILE_POSITION_CONFLICT", lidar_distance_mm=lidar_distance,
+                                          required_arrival=at_target and not at_front_wall)
+                        hold_for_manual_retry("到達タイルの位置が一致しないためマップを保留")
+                    break
                 walls = observe_tile_walls(lidar, view, stopping, motors=motors)
                 tile_map.refresh_wall_observation(walls)
                 if stopping.is_set():
@@ -7993,24 +8025,26 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     center_scan = lidar.snapshot()
                     check_lidar(lidar, center_scan)
                     long_y, long_info = estimate_post_turn_longitudinal_center(center_scan)
-                    if (long_y is not None
-                            and adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": long_y}, reset_lateral=True)):
-                        print(f"[CENTER] 停止後の前後位置推定を修正（左右ずれ無視）: {long_info}")
-                    else:
-                        adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": None}, reset_lateral=True)
-                        print(f"[CENTER] 前後壁不足/不整合。エンコーダ位置維持（左右ずれ無視）: {long_info}")
-                    # 移動完了時の前後ずれが許容値以上なら低速前進/後退でタイル中心へ微調整
-                    # （前壁規定距離停止・赤タイル+20mm延長時は意図した停止位置を維持）
+                    if long_y is not None and not adopt_lidar_center_estimate(
+                            tile_map, {"x_mm": None, "y_mm": long_y}):
+                        long_y = None
+                    at_expected_tile = (tile_map.x, tile_map.y) == current_target
+                    if (long_y is None and at_target and at_expected_tile
+                            and abs(tile_map.partial_mm) <= POST_TURN_CENTER_MAX_ADJUST_MM):
+                        long_y = tile_map.partial_mm
+                        long_info = {"mode": "stopped_position_estimate"}
                     fine_centered = False
-                    if ((not at_front_wall and not red_tracker.extension_applied
-                             or ("blue" in colors and (tile_map.x, tile_map.y) == current_target))
-                            and long_y is not None
-                            and abs(long_y) >= TILE_CENTER_FINE_TOLERANCE_MM):
-                        if not fine_center_tile_longitudinally(
-                            motors, lidar, view, stopping, args, long_y, long_info,
-                        ):
+                    if (at_expected_tile and long_y is not None
+                            and abs(long_y) > TILE_CENTER_FINE_TOLERANCE_MM
+                            and (not red_tracker.extension_applied or "blue" in colors)
+                            and (not at_front_wall or long_y > 0.0 or "blue" in colors)):
+                        fine_centered = fine_center_tile_longitudinally(
+                            motors, lidar, view, stopping, args, long_y, long_info)
+                        if stopping.is_set():
                             break
-                        fine_centered = True
+                        if not fine_centered:
+                            record_navigation("TILE_CENTER_UNCONFIRMED", initial_y_mm=long_y,
+                                              remaining_y_mm=tile_map.partial_mm)
                     # 姿勢補正・中心微調整が終わった正しい位置と向きで4辺を再確認し、
                     # 傾きや位置ずれ中に記録した誤判定があれば独立2回一致＋最新スキャンで即時訂正する。
                     settled_walls = observe_tile_walls(lidar, view, stopping, front_stop=False, motors=motors)
@@ -8031,6 +8065,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         long_y_mm=round(float(long_y), 1) if long_y is not None else None,
                         long_info=long_info,
                         fine_centered=fine_centered,
+                        remaining_y_mm=tile_map.partial_mm,
                         settled_walls=dict(settled_walls),
                         settled_confirmed=sorted(getattr(settled_walls, "confirmed_edges", ())),
                         settled_latest_walls=dict(settled_latest_walls),

@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.6"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.7"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -181,7 +181,7 @@ FORWARD_STALL_SECONDS = 2.0
 FORWARD_STALL_MIN_PROGRESS_MM = 3.0
 CENTER_RETRY_TOLERANCE_MM = 50.0
 CENTER_RETRY_MAX = 3
-TURN_POWER = 700
+TURN_POWER = 850
 ALIGNMENT_POWER = 700  # 実機の通常旋回と同じ始動可能な出力
 TURN_FINE_POWER = 500
 TURN_90_ENCODER_COUNTS = 2048
@@ -195,11 +195,12 @@ SIDE_WALL_VOTE_RATIO = 0.35
 LIDAR_TURN_SEARCH_WINDOW_DEG = 18
 TURN_ENCODER_SAFETY_RATIO = 1.15
 
-BASE_POWER = 1320
+BASE_POWER = 1600
 NEAR_WALL_POWER = 750
-ALIGN_BASE_POWER = 900
+FORWARD_APPROACH_POWER = 900
+ALIGN_BASE_POWER = 1080
 MIN_POWER = 700
-MAX_POWER = 1320
+MAX_POWER = 1600
 KP_WALL_DISTANCE = 8.0
 KP_WALL_ANGLE = 40.0
 ALIGN_DISTANCE_THRESHOLD_MM = 15.0
@@ -267,6 +268,16 @@ def crc8(data: bytes) -> int:
 def signed_encoder_delta(current: int, previous: int) -> int:
     """0..4095のエンコーダー値をまたいだ差分を-2048..2047へ直す。"""
     return ((current - previous + 2048) % 4096) - 2048
+
+
+def forward_base_power(clearance_mm: Optional[float], stop_mm: float,
+                       remaining_mm: float) -> int:
+    """距離に余裕のある区間を増速し、壁際とタイル中央の直前は減速する。"""
+    if clearance_mm is not None and clearance_mm <= stop_mm + FRONT_APPROACH_EXTRA_MM:
+        return NEAR_WALL_POWER
+    if remaining_mm <= 75.0 or (clearance_mm is not None and clearance_mm <= SLOWDOWN_CLEARANCE_MM):
+        return FORWARD_APPROACH_POWER
+    return BASE_POWER
 
 
 def mix_motor_power(base_power: int, correction: int) -> tuple[int, int]:
@@ -2447,35 +2458,33 @@ def estimate_forward_motion(reference: Scan, current: Scan,
         return None
     distance_image = cv2.distanceTransform(255 - binary, cv2.DIST_L2, 3)
     mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
-    candidates = []
-    rotated_candidates = []
+    # 通常の前進はエンコーダーの±8cmを照合し、候補ごとに最も合う角度を取る。
+    minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
+    search_mm = np.arange(minimum_mm, encoder_mm + 81.0, 5.0)
+    best_scores = np.full(len(search_mm), float("inf"))
+    best_angles = np.zeros(len(search_mm))
+    min_points = max(40, len(current_xy) * 0.40)
     for angle in range(-14, 15, 2):
         radians = math.radians(angle)
         rotation = np.array([[math.cos(radians), -math.sin(radians)],
                              [math.sin(radians), math.cos(radians)]])
         rotated = current_xy @ rotation.T
+        rows = np.rint(center - (rotated[:, 1] + search_mm[:, None]) / mm_per_pixel).astype(int)
+        valid_rows = (rows >= 0) & (rows < SOURCE_SIZE)
+        rows = np.clip(rows, 0, SOURCE_SIZE - 1)
         for side_mm in (-20.0, 0.0, 20.0):
-            px = np.rint(center + (rotated[:, 0] + side_mm) / mm_per_pixel).astype(int)
-            rotated_candidates.append((float(angle), px, rotated[:, 1],
-                                       (px >= 0) & (px < SOURCE_SIZE)))
-    # 通常は元の±8cm探索へ戻す。0mmへの誤照合で原点に留まらない。
-    minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
-    search_mm = np.arange(minimum_mm, encoder_mm + 81.0, 5.0)
-    for forward_mm in search_mm:
-        best_score = float("inf")
-        best_angle = 0.0
-        for angle, px, rotated_y, valid_x in rotated_candidates:
-            py = np.rint(center - (rotated_y + forward_mm) / mm_per_pixel).astype(int)
-            valid = valid_x & (py >= 0) & (py < SOURCE_SIZE)
-            if np.count_nonzero(valid) < max(40, len(current_xy) * 0.40):
-                continue
-            errors = distance_image[py[valid], px[valid]] * mm_per_pixel
-            score = float(np.mean(np.minimum(errors, 40.0)))
-            if score < best_score:
-                best_score = score
-                best_angle = angle
-        if math.isfinite(best_score):
-            candidates.append((best_score, float(forward_mm), best_angle))
+            cols = np.rint(center + (rotated[:, 0] + side_mm) / mm_per_pixel).astype(int)
+            valid = valid_rows & ((cols >= 0) & (cols < SOURCE_SIZE))
+            cols = np.clip(cols, 0, SOURCE_SIZE - 1)
+            counts = np.count_nonzero(valid, axis=1)
+            scores = np.minimum(distance_image[rows, cols] * mm_per_pixel, 40.0)
+            averages = np.sum(scores, axis=1, where=valid, dtype=np.float64) / np.maximum(counts, 1)
+            better = (counts >= min_points) & (averages < best_scores)
+            best_scores[better] = averages[better]
+            best_angles[better] = angle
+    candidates = [(float(score), float(distance), float(angle))
+                  for score, distance, angle in zip(best_scores, search_mm, best_angles)
+                  if math.isfinite(score)]
     if not candidates:
         return None
     best_score, best_distance, best_angle = min(candidates)
@@ -4848,6 +4857,9 @@ def turn_in_place(
         f"encoder={((accumulated_left + accumulated_right) / 2.0):.0f}/{target_counts:.0f}, "
         f"lidar={lidar_rotation}, score={lidar_score:.3f}, matches={lidar_matches}"
     )
+    _log_active_event("TURN_MOTOR_COMPLETE", direction=direction, commanded_angle_deg=angle_deg,
+                      rotation_power=power, motor_seconds=round(time.monotonic() - started, 3),
+                      finish_reason=finish_reason)
     return lidar_rotation
 
 
@@ -5119,8 +5131,10 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
         samples = []
         diagnostics = []
         near_wall = False
-        for _ in range(2):
-            stopping.wait(POINT_LIFETIME_SECONDS + 0.05)
+        interval = POINT_LIFETIME_SECONDS + 0.05
+        for sample_index in range(2):
+            # 旋回後に既に静止した時間を最初の測定に使う。2回目は独立観測を待つ。
+            stopping.wait(remaining_stop_settle(motors, interval) if sample_index == 0 else interval)
             if stopping.is_set():
                 return False
             scan = lidar.snapshot()
@@ -7799,7 +7813,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     pre_move_center_info=pre_move_center_info,
                     target_mm=round(float(target_mm), 1),
                 )
-                motors.drive(BASE_POWER, BASE_POWER)
+                initial_power = forward_base_power(clear, args.stop_command_cm * 10.0, target_mm)
+                motors.drive(initial_power, initial_power)
                 return True
             navigation_retryable = True
             command = "NAV: WAIT CLEAR ROUTE"
@@ -8290,8 +8305,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     scan, left_clearance, right_clearance, left_ahead, right_ahead, wall_fit=wall_fit)
                 last_guidance = now
             distance_error, angle_error, guidance = cached_guidance
-            base = NEAR_WALL_POWER if (wall_clearance is not None and
-                                       wall_clearance <= SLOWDOWN_CLEARANCE_MM) else BASE_POWER
+            active_target_mm = blue_center_mm if blue_at_entry is not None else target_mm
+            base = forward_base_power(wall_clearance, args.stop_command_cm * 10.0,
+                                      active_target_mm - travelled)
             if center_retry_count:
                 base = min(base, NEAR_WALL_POWER)
             if (abs(distance_error) >= ALIGN_DISTANCE_THRESHOLD_MM or
@@ -8401,7 +8417,7 @@ def parse_args() -> argparse.Namespace:
         "--turn-power",
         type=int,
         default=TURN_POWER,
-        help=f"旋回出力。前進の既定{BASE_POWER * FORWARD_POWER_SCALE}より小さい値にする（既定700）",
+        help=f"旋回出力。前進の既定{BASE_POWER * FORWARD_POWER_SCALE}より小さい値にする（既定{TURN_POWER}）",
     )
     parser.add_argument(
         "--turn-90-counts",

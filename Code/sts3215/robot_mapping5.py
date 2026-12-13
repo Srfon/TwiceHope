@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.1"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.2"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -131,11 +131,11 @@ BLACK_STOP_CONFIRM_WINDOW_SECONDS = 0.40
 RETRY_ROTATION_CLEARANCE_MM = 80.0  # 走行用の正面停止距離とは別の、その場旋回の近接範囲
 BLACK_AFTER_BLUE_MIN_ADVANCE_MM = 75.0
 BLACK_AFTER_BLUE_MIN_SECONDS = 0.30
-BLACK_RETREAT_POWER = 350
+BLACK_RETREAT_POWER = 400
 BLACK_RETREAT_REAR_CLEARANCE_MM = 45.0
 BLACK_RETREAT_MIN_PROGRESS_MM = 2.0
 BLACK_RETREAT_STALL_SECONDS = 1.5
-BLACK_RETREAT_TIMEOUT_SPEED_MM_S = 10.0  # 低速後退の時間予算用。進捗停止は別に監視する。
+BLACK_RETREAT_TIMEOUT_SECONDS = 10.0  # 初回後退・点群照合・追加後退で共有する。
 BLACK_CENTER_APPROACH_RESERVE_MM = 48.0
 BLACK_CENTER_BACK_STEP_MM = 40.0
 BLACK_CENTER_MAX_STEPS = 6
@@ -6142,11 +6142,10 @@ def distance_to_next_center(m: TileMap, target: tuple[int, int]) -> float:
 
 
 def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
-                       reverse_mm: float, timeout: float) -> bool:
-    """指定した距離だけ、低速で同じ向きのまま後退する。"""
+                       reverse_mm: float, deadline: float) -> bool:
+    """共通の終了時刻までに、指定した距離を同じ向きのまま後退する。"""
     started = time.monotonic()
-    budget_seconds = max(timeout, BLACK_RETREAT_STALL_SECONDS + reverse_mm / BLACK_RETREAT_TIMEOUT_SPEED_MM_S)
-    deadline = started + budget_seconds
+    budget_seconds = max(0.0, deadline - started)
     last_progress_at = started
     progress_reference = remaining = reverse_mm
     reason = "BLACK_RETREAT_TIMEOUT"
@@ -6160,8 +6159,11 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
             if raw_corridor_has_obstacle(scan, 180.0, ROBOT_RADIUS_MM + BLACK_RETREAT_REAR_CLEARANCE_MM):
                 reason = "BLACK_RETREAT_REAR_OBSTACLE"
                 break
+            if time.monotonic() >= deadline:
+                break
             motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER)
-            if stopping.wait(CONTROL_INTERVAL_SECONDS):
+            wait_seconds = max(0.0, min(CONTROL_INTERVAL_SECONDS, deadline - time.monotonic()))
+            if stopping.wait(wait_seconds):
                 break
             left, right = motors.encoder_pair()
             counts = (abs(signed_encoder_delta(left, previous_left))
@@ -6268,7 +6270,7 @@ def black_center_measurement(lidar: MS200, motors: Motors, stopping: threading.E
 
 
 def back_out_of_black_tile(motors: Motors, lidar: MS200, stopping: threading.Event,
-                           target: tuple[int, int], forward_mm: float, timeout: float, *,
+                           target: tuple[int, int], forward_mm: float, deadline: float, *,
                            reserve_mm: float = 0.0) -> bool:
     """停止までに実測した前進量を基準に、照合を始める位置まで後退する。"""
     with tile_map.lock:
@@ -6283,7 +6285,7 @@ def back_out_of_black_tile(motors: Motors, lidar: MS200, stopping: threading.Eve
             return False
         initial_reverse_mm = forward_mm - reserved
         print(f"[BLACK] 初回後退 {initial_reverse_mm:.1f}mm (実測前進量 {forward_mm:.1f}mm)")
-        returned = retreat_from_black(motors, lidar, stopping, initial_reverse_mm, timeout)
+        returned = retreat_from_black(motors, lidar, stopping, initial_reverse_mm, deadline)
         return returned
     finally:
         try:
@@ -6304,7 +6306,8 @@ def log_black_recovery(lidar: MS200, view: Optional[SharedView], event: str, **d
 def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
                             stopping: threading.Event, args: argparse.Namespace,
                             target: tuple[int, int], forward_mm: float) -> bool:
-    """直前タイルの中央点群と一致するまで、後退と停止照合を繰り返す。"""
+    """同じ10秒の上限内で、中央への後退と停止照合を行う。"""
+    deadline = time.monotonic() + BLACK_RETREAT_TIMEOUT_SECONDS
     with tile_map.lock:
         origin_position = tile_map._segment_origin or tuple(tile_map.position_mm)
         reference = tile_map.black_center_reference
@@ -6313,9 +6316,10 @@ def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
     reserve = BLACK_CENTER_APPROACH_RESERVE_MM if reference is not None else 0.0
     view.set_next_action("黒タイル検知: 後退")
     log_black_recovery(lidar, view, "BLACK_RETREAT_START", target=target, forward_mm=forward_mm,
-                       initial_reverse_mm=max(0.0, forward_mm - reserve), center_reference=reference is not None)
+                       initial_reverse_mm=max(0.0, forward_mm - reserve), center_reference=reference is not None,
+                       budget_seconds=BLACK_RETREAT_TIMEOUT_SECONDS, power=BLACK_RETREAT_POWER)
     if not back_out_of_black_tile(motors, lidar, stopping, target, forward_mm,
-                                  args.turn_timeout_seconds, reserve_mm=reserve):
+                                  deadline, reserve_mm=reserve):
         log_black_recovery(lidar, view, "BLACK_RETREAT_INCOMPLETE", target=target)
         return False
     if stopping.is_set():
@@ -6341,7 +6345,7 @@ def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
                 view.set_next_action("黒タイル後退: 出発位置まで戻して再照合")
                 log_black_recovery(lidar, view, "BLACK_CENTER_ENCODER_FALLBACK", target=target,
                                    extra_reverse_mm=reserved_mm)
-                if not retreat_from_black(motors, lidar, stopping, reserved_mm, args.turn_timeout_seconds):
+                if not retreat_from_black(motors, lidar, stopping, reserved_mm, deadline):
                     log_black_recovery(lidar, view, "BLACK_RETREAT_INCOMPLETE", target=target)
                     return False
                 try:
@@ -6365,7 +6369,7 @@ def recover_from_black_tile(motors: Motors, lidar: MS200, view: SharedView,
             return False
         previous_y = y
         if not retreat_from_black(motors, lidar, stopping,
-                                  min(y, BLACK_CENTER_BACK_STEP_MM), args.turn_timeout_seconds):
+                                  min(y, BLACK_CENTER_BACK_STEP_MM), deadline):
             log_black_recovery(lidar, view, "BLACK_RETREAT_INCOMPLETE", target=target)
             return False
     return False

@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-12.5"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.1"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -135,7 +135,7 @@ BLACK_RETREAT_POWER = 350
 BLACK_RETREAT_REAR_CLEARANCE_MM = 45.0
 BLACK_RETREAT_MIN_PROGRESS_MM = 2.0
 BLACK_RETREAT_STALL_SECONDS = 1.5
-BLACK_RETREAT_TIMEOUT_SPEED_MM_S = 40.0
+BLACK_RETREAT_TIMEOUT_SPEED_MM_S = 10.0  # 低速後退の時間予算用。進捗停止は別に監視する。
 BLACK_CENTER_APPROACH_RESERVE_MM = 48.0
 BLACK_CENTER_BACK_STEP_MM = 40.0
 BLACK_CENTER_MAX_STEPS = 6
@@ -6145,9 +6145,11 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
                        reverse_mm: float, timeout: float) -> bool:
     """指定した距離だけ、低速で同じ向きのまま後退する。"""
     started = time.monotonic()
-    deadline = started + max(timeout, BLACK_RETREAT_STALL_SECONDS + reverse_mm / BLACK_RETREAT_TIMEOUT_SPEED_MM_S)
+    budget_seconds = max(timeout, BLACK_RETREAT_STALL_SECONDS + reverse_mm / BLACK_RETREAT_TIMEOUT_SPEED_MM_S)
+    deadline = started + budget_seconds
     last_progress_at = started
     progress_reference = remaining = reverse_mm
+    reason = "BLACK_RETREAT_TIMEOUT"
     try:
         if reverse_mm <= 0.0:
             return not stopping.is_set()
@@ -6156,31 +6158,37 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
             scan = lidar.snapshot()
             check_lidar(lidar, scan)
             if raw_corridor_has_obstacle(scan, 180.0, ROBOT_RADIUS_MM + BLACK_RETREAT_REAR_CLEARANCE_MM):
-                print("[BLACK] 後方に障害物。後退を中断")
-                log_black_recovery(lidar, None, "BLACK_RETREAT_REAR_OBSTACLE", remaining_mm=remaining)
-                return False
+                reason = "BLACK_RETREAT_REAR_OBSTACLE"
+                break
             motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER)
             if stopping.wait(CONTROL_INTERVAL_SECONDS):
-                return False
+                break
             left, right = motors.encoder_pair()
             counts = (abs(signed_encoder_delta(left, previous_left))
                       + abs(signed_encoder_delta(right, previous_right))) / 2.0
             remaining -= counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
             if remaining <= 0.0:
-                return True
+                reason = "BLACK_RETREAT_DISTANCE_REACHED"
+                break
             now = time.monotonic()
             if progress_reference - remaining >= BLACK_RETREAT_MIN_PROGRESS_MM:
                 progress_reference = remaining
                 last_progress_at = now
             elif now - last_progress_at >= BLACK_RETREAT_STALL_SECONDS:
-                print(f"[BLACK] 後退のエンコーダー値が変化しないため停止: 残り{remaining:.1f}mm")
-                log_black_recovery(lidar, None, "BLACK_RETREAT_NO_ENCODER_PROGRESS", remaining_mm=remaining)
-                return False
+                reason = "BLACK_RETREAT_NO_ENCODER_PROGRESS"
+                break
             previous_left, previous_right = left, right
-        print(f"[BLACK] 後退を中断: 残り{max(0, remaining):.1f}mm")
-        return False
     finally:
         motors.stop(force=True)
+    if stopping.is_set() and reason == "BLACK_RETREAT_TIMEOUT":
+        reason = "BLACK_RETREAT_INTERRUPTED"
+    elapsed = time.monotonic() - started
+    print(f"[BLACK] {reason}: 後退 {reverse_mm - remaining:.1f}/{reverse_mm:.1f}mm "
+          f"({elapsed:.2f}s / 上限 {budget_seconds:.2f}s)")
+    log_black_recovery(lidar, None, reason, requested_mm=reverse_mm,
+                       reversed_mm=reverse_mm - remaining, remaining_mm=max(0.0, remaining),
+                       elapsed_seconds=elapsed, budget_seconds=budget_seconds)
+    return reason == "BLACK_RETREAT_DISTANCE_REACHED" and not stopping.is_set()
 
 
 def remember_black_center(lidar: MS200, scan: Scan) -> None:

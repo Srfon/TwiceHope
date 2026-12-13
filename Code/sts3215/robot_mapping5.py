@@ -106,7 +106,7 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.7"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.8"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -182,7 +182,7 @@ FORWARD_STALL_MIN_PROGRESS_MM = 3.0
 CENTER_RETRY_TOLERANCE_MM = 50.0
 CENTER_RETRY_MAX = 3
 TURN_POWER = 850
-ALIGNMENT_POWER = 700  # 実機の通常旋回と同じ始動可能な出力
+ALIGNMENT_POWER = 700  # 停止中の角度微調整用。
 TURN_FINE_POWER = 500
 TURN_90_ENCODER_COUNTS = 2048
 TURN_90_SCALE = 1.30  # 左右90度にも180度で良好だった倍率を初期値として適用
@@ -250,7 +250,11 @@ POST_TURN_CENTER_SINGLE_MAX_STD_MM = 10.0
 POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM = 900.0
 TILE_CENTER_FINE_TOLERANCE_MM = 15.0  # 移動完了時の前後ずれ許容値（これ以上なら中心へ微調整）
 TILE_CENTER_FINE_MAX_STEP_MM = 75.0
-TILE_CENTER_FINE_MAX_PASSES = 2
+TILE_CENTER_BRAKE_MM = 120.0
+TILE_CENTER_CRAWL_MM = 45.0
+TILE_CENTER_FINE_POWER = 700
+TILE_CENTER_FINE_POLL_SECONDS = 0.02
+TILE_CENTER_FINE_MAX_PASSES = 3
 TILE_CENTER_FINE_TIMEOUT_SECONDS = 2.5
 # マネージャーと共有するリトライ通知。GPIO27緊急停止後だけ更新。
 RETRY_SIGNAL_PATH = Path(os.environ.get(
@@ -270,12 +274,20 @@ def signed_encoder_delta(current: int, previous: int) -> int:
     return ((current - previous + 2048) % 4096) - 2048
 
 
+def encoder_travel_mm(before: tuple[int, int], after: tuple[int, int]) -> float:
+    """両輪のエンコーダー差分を距離へ換算する。"""
+    counts = sum(abs(signed_encoder_delta(new, old)) for old, new in zip(before, after)) / 2.0
+    return counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+
+
 def forward_base_power(clearance_mm: Optional[float], stop_mm: float,
                        remaining_mm: float) -> int:
     """距離に余裕のある区間を増速し、壁際とタイル中央の直前は減速する。"""
-    if clearance_mm is not None and clearance_mm <= stop_mm + FRONT_APPROACH_EXTRA_MM:
+    if (remaining_mm <= TILE_CENTER_CRAWL_MM
+            or (clearance_mm is not None and clearance_mm <= stop_mm + FRONT_APPROACH_EXTRA_MM)):
         return NEAR_WALL_POWER
-    if remaining_mm <= 75.0 or (clearance_mm is not None and clearance_mm <= SLOWDOWN_CLEARANCE_MM):
+    if (remaining_mm <= TILE_CENTER_BRAKE_MM
+            or (clearance_mm is not None and clearance_mm <= SLOWDOWN_CLEARANCE_MM)):
         return FORWARD_APPROACH_POWER
     return BASE_POWER
 
@@ -5800,18 +5812,15 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
         last_progress_mm = 0.0
         last_progress_time = time.monotonic()
         deadline = last_progress_time + TILE_CENTER_FINE_TIMEOUT_SECONDS
-        power = direction_sign * NEAR_WALL_POWER
+        power = direction_sign * TILE_CENTER_FINE_POWER
         aborted_by_wall = False
         try:
             motors.drive(power, power)
             while not stopping.is_set():
                 now = time.monotonic()
                 cur_left, cur_right = motors.encoder_pair()
-                step_mm = ((abs(signed_encoder_delta(cur_left, prev_left))
-                            + abs(signed_encoder_delta(cur_right, prev_right))) / 2.0
-                           * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS))
+                moved_mm += encoder_travel_mm((prev_left, prev_right), (cur_left, cur_right))
                 prev_left, prev_right = cur_left, cur_right
-                moved_mm += step_mm
                 if moved_mm - last_progress_mm >= 2.0:
                     last_progress_mm = moved_mm
                     last_progress_time = now
@@ -5832,8 +5841,8 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
                     if raw_corridor_has_obstacle(live_scan, 180.0, ROBOT_RADIUS_MM + stop_mm):
                         aborted_by_wall = True
                         break
-                render(lidar, view, moved_mm, f"CENTER FINE {action_word} {move_mm:.0f}mm")
-                stopping.wait(CONTROL_INTERVAL_SECONDS)
+                # 画像生成を挟まず、短い間隔で停止距離を監視する。
+                stopping.wait(TILE_CENTER_FINE_POLL_SECONDS)
         finally:
             motors.stop(force=True)
         if stopping.is_set():
@@ -5843,10 +5852,8 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
             return False
         after_scan = lidar.snapshot()
         check_lidar(lidar, after_scan)
-        left, right = motors.encoder_pair()
-        coast = (abs(signed_encoder_delta(left, prev_left))
-                 + abs(signed_encoder_delta(right, prev_right))) / 2.0
-        moved_mm += coast * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+        coast_mm = encoder_travel_mm((prev_left, prev_right), motors.encoder_pair())
+        moved_mm += coast_mm
         encoder_y = y_offset + direction_sign * moved_mm
         new_y, new_info = estimate_post_turn_longitudinal_center(after_scan)
         if (new_y is None or not math.isfinite(new_y)
@@ -5854,6 +5861,8 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
             new_y, new_info = encoder_y, {"mode": "center_correction_encoder"}
         if not adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": new_y}):
             return False
+        _log_active_event("TILE_CENTER_FINE_STEP", initial_y_mm=y_offset, moved_mm=moved_mm,
+                          coast_mm=coast_mm, remaining_y_mm=new_y, source=new_info.get("mode"))
         print(f"[TILE CENTER FINE] 補正後: {y_offset:+.1f}mm -> {new_y:+.1f}mm "
               f"(実移動={moved_mm:.1f}mm, mode={new_info.get('mode')})")
         if abs(new_y) <= TILE_CENTER_FINE_TOLERANCE_MM:
@@ -7984,9 +7993,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     break
                 # 停止後の最終エンコーダ差分を含める。
                 final_left, final_right = motors.encoder_pair()
-                travelled += (abs(signed_encoder_delta(final_left, previous_left)) +
-                              abs(signed_encoder_delta(final_right, previous_right))) / 2.0 * (
-                                  math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
+                stop_coast_mm = encoder_travel_mm((previous_left, previous_right), (final_left, final_right))
+                travelled += stop_coast_mm
+                total_travelled += stop_coast_mm
                 previous_left, previous_right = final_left, final_right
                 command = "STOP: FRONT WALL" if at_front_wall else "STOP: TILE CENTER"
                 if front_approach.limit_mm is not None and not at_front_wall:
@@ -8009,6 +8018,13 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 if stopping.is_set():
                     break
                 wall_processing_done = time.monotonic()
+                # 停止指令直後にまだ回っていた分も、壁観測後に一度だけ加える。
+                settled_encoders = motors.encoder_pair()
+                settling_coast_mm = encoder_travel_mm((previous_left, previous_right), settled_encoders)
+                travelled += settling_coast_mm
+                total_travelled += settling_coast_mm
+                stop_coast_mm += settling_coast_mm
+                previous_left, previous_right = settled_encoders
                 # 停止時は非破壊マージ。5cm未満は座標と属性を変更しない。
                 # 経路はエンコーダ中心で、LiDAR位置補正は信頼性検査を通した場合だけ。
                 stop_scan = lidar.snapshot()
@@ -8057,6 +8073,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     segment_no=segment_no,
                     stop_reason=command,
                     travelled_mm=round(float(travelled), 1),
+                    stop_coast_mm=round(stop_coast_mm, 2),
                     target_mm=round(float(target_mm), 1),
                     lidar_distance_mm=(round(float(lidar_distance), 1)
                                        if lidar_distance is not None else None),
@@ -8077,9 +8094,25 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         break
                     alignment_done = time.monotonic()
                     # 停止後の周囲LiDARから進行方向の前後ずれのみを検証（左右ずれは無視）。
+                    if stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.05)):
+                        break
                     center_scan = lidar.snapshot()
                     check_lidar(lidar, center_scan)
                     long_y, long_info = estimate_post_turn_longitudinal_center(center_scan)
+                    if long_y is not None and abs(long_y - tile_map.partial_mm) > 2 * TILE_CENTER_FINE_TOLERANCE_MM:
+                        if stopping.wait(POINT_LIFETIME_SECONDS + 0.05):
+                            break
+                        confirmation_scan = lidar.snapshot()
+                        check_lidar(lidar, confirmation_scan)
+                        confirmation_y, confirmation_info = estimate_post_turn_longitudinal_center(confirmation_scan)
+                        if (confirmation_scan.timestamp - center_scan.timestamp < POINT_LIFETIME_SECONDS
+                                or confirmation_y is None
+                                or abs(confirmation_y - long_y) > TILE_CENTER_FINE_TOLERANCE_MM):
+                            record_navigation("CENTER_LIDAR_DISAGREEMENT", first_y_mm=long_y,
+                                              second_y_mm=confirmation_y, odometry_y_mm=tile_map.partial_mm)
+                            long_y = None
+                        else:
+                            long_y, long_info = confirmation_y, confirmation_info
                     if long_y is not None and not adopt_lidar_center_estimate(
                             tile_map, {"x_mm": None, "y_mm": long_y}):
                         long_y = None
@@ -8306,17 +8339,21 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 last_guidance = now
             distance_error, angle_error, guidance = cached_guidance
             active_target_mm = blue_center_mm if blue_at_entry is not None else target_mm
-            base = forward_base_power(wall_clearance, args.stop_command_cm * 10.0,
-                                      active_target_mm - travelled)
+            remaining_mm = active_target_mm - travelled
+            base = forward_base_power(wall_clearance, args.stop_command_cm * 10.0, remaining_mm)
             if center_retry_count:
                 base = min(base, NEAR_WALL_POWER)
             if (abs(distance_error) >= ALIGN_DISTANCE_THRESHOLD_MM or
                     abs(angle_error) >= ALIGN_ANGLE_THRESHOLD_DEG):
                 base = min(base, ALIGN_BASE_POWER)
+            steering_limit = MAX_STEERING
+            if remaining_mm <= TILE_CENTER_CRAWL_MM:
+                # 最低出力への丸めで両輪が加速しない範囲に操舵差を収める。
+                steering_limit = min(steering_limit, base - MIN_POWER)
             correction = int(np.clip(args.steering_sign *
                                      (KP_WALL_DISTANCE * distance_error +
                                       KP_WALL_ANGLE * angle_error),
-                                     -MAX_STEERING, MAX_STEERING))
+                                     -steering_limit, steering_limit))
             left, right = mix_motor_power(base, correction)
             motors.drive(left, right)
             command = (f"{guidance} NAV S{segment_no} "

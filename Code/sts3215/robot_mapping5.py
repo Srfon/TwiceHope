@@ -105,13 +105,14 @@ LIDAR_STALE_SECONDS = 0.5
 POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
+CONTROL_INTERVAL_APPROACH_SECONDS = 0.02  # 目標タイル中央の手前180mmは20ms周期で高精度監視
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-15.1"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4-UNLIMITED-CENTERING + WALL-SYMBOLS"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
 ENABLE_BROWSER_DISPLAY = True   # TrueでWebブラウザ表示（http://<PiのIP>:8000/）を有効化
-FORWARD_POWER_SCALE = 1  # 低速接近・中央補正・後退も個別の指定出力で駆動
+FORWARD_POWER_SCALE = 1  # 前の基準速度（等倍: BASE_POWER=1200）へ戻す
 USB_CAMERA_PORT_PREFIX = "/dev/v4l/by-path/platform-xhci-hcd."
 DEFAULT_COLOR_CAMERA = USB_CAMERA_PORT_PREFIX + "0-usb-0:2:1.0-video-index0"
 DEFAULT_LEFT_LETTER_CAMERA = USB_CAMERA_PORT_PREFIX + "1-usb-0:1:1.0-video-index0"
@@ -184,8 +185,8 @@ FORWARD_STALL_SECONDS = 2.0
 FORWARD_STALL_MIN_PROGRESS_MM = 3.0
 CENTER_RETRY_TOLERANCE_MM = 50.0
 CENTER_RETRY_MAX = 3
-TURN_POWER = 850
-ALIGNMENT_POWER = 700  # 停止中の角度微調整用。
+TURN_POWER = 700
+ALIGNMENT_POWER = 700  # 実機の通常旋回と同じ始動可能な出力
 TURN_FINE_POWER = 500
 TURN_90_ENCODER_COUNTS = 2048
 TURN_90_SCALE = 1.30  # 左右90度にも180度で良好だった倍率を初期値として適用
@@ -198,67 +199,73 @@ SIDE_WALL_VOTE_RATIO = 0.35
 LIDAR_TURN_SEARCH_WINDOW_DEG = 18
 TURN_ENCODER_SAFETY_RATIO = 1.15
 
-BASE_POWER = 1600
+BASE_POWER = 1200
 NEAR_WALL_POWER = 750
-FORWARD_APPROACH_POWER = 900
-ALIGN_BASE_POWER = 1080
+ALIGN_BASE_POWER = 900
 MIN_POWER = 700
-MAX_POWER = 1600
-KP_WALL_DISTANCE = 8.0
-KP_WALL_ANGLE = 40.0
+MAX_POWER = 1450  # 巡航出力1200を維持しつつ左右操舵の余力を確保
+KP_WALL_DISTANCE = 8.5
+KD_WALL_DISTANCE = 1.4  # 横位置誤差の微分ダンピング（蛇行・オーバーシュート抑制）
+KP_WALL_ANGLE = 42.0
 ALIGN_DISTANCE_THRESHOLD_MM = 15.0
 ALIGN_ANGLE_THRESHOLD_DEG = 1.5
 MAX_STEERING = 250
+STEERING_POWER_RATIO = 0.21
+MAX_STEERING_HIGH_SPEED = 360
+FORWARD_DECEL_MM_S2 = 240.0  # 目標タイル中央・前壁へ向けた連続減速レート
+FORWARD_STOP_LEAD_SECONDS = 0.08  # 停止コマンド後の空走先読み基準時間
+FORWARD_APPROACH_WINDOW_MM = 140.0
+FORWARD_CRAWL_POWER = 700  # 目標中央直前も始動可能なMIN_POWER(700)を維持し手前失速を防ぐ
 
 # タイル移動終了後、通常の画像切り出し(前後500mm)や2500mm上限とは
-# 独立した「MS200生点群の全有効距離」を使った側壁平行補正。
-TILE_PARALLEL_TOLERANCE_DEG = 12.0  # 小角度の再旋回による過補正を避ける
-FORWARD_ALIGN_TRIGGER_DEG = 10.0
-FORWARD_ALIGN_RESUME_DEG = 5.0
-TURN_PARALLEL_TOLERANCE_DEG = 20.0  # 通常旋回後は±20度以内を許容する
-INITIAL_HEADING_TOLERANCE_DEG = 20.0
-TILE_PARALLEL_MAX_CORRECTION_DEG = 12.0
-TILE_PARALLEL_MAX_MEASURED_DEG = 20.0
-TURN_PARALLEL_MAX_MEASURED_DEG = 30.0  # 旋回不足は側壁推定の有効角度内まで補正する
-TILE_PARALLEL_MIN_SPAN_MM = 200.0
-TILE_PARALLEL_INLIER_MM = 35.0
+# 独立した「MS200生点群の全有効距離（無制限）」を使った左右傾き補正。
+TILE_PARALLEL_TOLERANCE_DEG = 3.5  # 全有効距離LiDARで左右傾きを±3.5°以内へ収束
+FORWARD_ALIGN_TRIGGER_DEG = 9.0
+FORWARD_ALIGN_RESUME_DEG = 4.0
+TURN_PARALLEL_TOLERANCE_DEG = 4.5  # 旋回後も±4.5°以内へ確実に平行補正
+INITIAL_HEADING_TOLERANCE_DEG = 6.0
+TILE_PARALLEL_MAX_CORRECTION_DEG = 18.0
+TILE_PARALLEL_MAX_MEASURED_DEG = 25.0
+TURN_PARALLEL_MAX_MEASURED_DEG = 32.0  # 旋回不足は側壁・前後壁推定の有効角度内まで補正する
+TILE_PARALLEL_MIN_SPAN_MM = 180.0
+TILE_PARALLEL_ORTHOGONAL_MIN_SPAN_MM = 125.0  # 1タイル幅の前後横壁(約280mm)を確実に捉える下限スパン
+TILE_PARALLEL_INLIER_MM = 32.0
 TILE_PARALLEL_MIN_INLIERS = 7
-TILE_PARALLEL_RETRIES = 3
+TILE_PARALLEL_RETRIES = 4
 # 旋回後の補正は1回の観測では行わない（誤検出による過旋回を防止）。
-TURN_ALIGN_TOLERANCE_DEG = 12.0
+TURN_ALIGN_TOLERANCE_DEG = 4.0
 TURN_ALIGN_MEASUREMENT_SPREAD_DEG = 3.0
-TURN_ALIGN_MAX_TRUSTED_ERROR_DEG = 22.0
-TURN_ALIGN_MAX_STEP_DEG = 12.0
-TURN_ALIGN_MAX_PASSES = 3
+TURN_ALIGN_MAX_TRUSTED_ERROR_DEG = 24.0
+TURN_ALIGN_MAX_STEP_DEG = 14.0
+TURN_ALIGN_MAX_PASSES = 4
 UTURN_HOUGH_SEARCH_DEG = 54
 UTURN_MAX_TRUSTED_ERROR_DEG = 50.0
 UTURN_ALIGN_MAX_PASSES = 5
 # 長距離点群から対向2壁を認識できる場合だけ中心位置を推定。
-CENTERING_TOLERANCE_MM = 18.0
-CENTERING_MAX_ADJUST_MM = 70.0
+CENTERING_TOLERANCE_MM = 15.0
+CENTERING_MAX_ADJUST_MM = 90.0
 CENTERING_WALL_PAIR_TOLERANCE_MM = 55.0
 CENTERING_LATERAL_MAX_STEER_MM = 65.0
-# 前後LiDAR測距によるタイル中心ずれ補正（出発前の前進量 target_mm と到着時の中心微調整に反映）。
-POST_TURN_CENTER_MAX_ADJUST_MM = 80.0
-POST_TURN_CENTER_MAX_RANGE_MM = 2000.0  # 約6タイル先までの前後壁を対象
-POST_TURN_CENTER_CORRIDOR_HALF_MM = 110.0  # 側壁(±155mm付近)を拾わない中央帯幅
-POST_TURN_CENTER_CENTER_BAND_MM = 55.0  # 中央帯に実壁点があることを要求
-POST_TURN_CENTER_WALL_BAND_MM = 32.0
+# 無制限距離LiDAR測距による目標タイル中央からの前後ずれ補正（距離上限なし）。
+POST_TURN_CENTER_MAX_ADJUST_MM = 120.0
+POST_TURN_CENTER_MAX_RANGE_MM = None  # 距離上限なし：MS200生点群の全有効距離を使用
+POST_TURN_CENTER_CORRIDOR_HALF_MM = 115.0  # 側壁(±150mm付近)を拾わない中央帯幅
+POST_TURN_CENTER_CENTER_BAND_MM = 60.0  # 中央帯に実壁点があることを要求
+POST_TURN_CENTER_WALL_BAND_MM = 34.0
 POST_TURN_CENTER_MIN_POINTS = 6
 POST_TURN_CENTER_MIN_SPAN_MM = 55.0
-POST_TURN_CENTER_MAX_STD_MM = 12.0
-POST_TURN_CENTER_SINGLE_MIN_POINTS = 8
-POST_TURN_CENTER_SINGLE_MIN_SPAN_MM = 70.0
-POST_TURN_CENTER_SINGLE_MAX_STD_MM = 10.0
-POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM = 900.0
-TILE_CENTER_FINE_TOLERANCE_MM = 15.0  # 移動完了時の前後ずれ許容値（これ以上なら中心へ微調整）
-TILE_CENTER_FINE_MAX_STEP_MM = 75.0
-TILE_CENTER_BRAKE_MM = 120.0
-TILE_CENTER_CRAWL_MM = 45.0
-TILE_CENTER_FINE_POWER = 700
-TILE_CENTER_FINE_POLL_SECONDS = 0.02
-TILE_CENTER_FINE_MAX_PASSES = 3
-TILE_CENTER_FINE_TIMEOUT_SECONDS = 2.5
+POST_TURN_CENTER_MAX_STD_MM = 14.0
+POST_TURN_CENTER_SINGLE_MIN_POINTS = 7
+POST_TURN_CENTER_SINGLE_MIN_SPAN_MM = 65.0
+POST_TURN_CENTER_SINGLE_MAX_STD_MM = 12.0
+POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM = None  # 片側開放時も全有効距離の壁から前後ずれを算出
+TILE_CENTER_FINE_TOLERANCE_MM = 12.0  # 移動完了時の前後ずれ許容値（これ以上なら中心へ微調整）
+TILE_CENTER_FINE_MAX_STEP_MM = 100.0
+TILE_CENTER_FINE_MAX_PASSES = 4
+TILE_CENTER_FINE_TIMEOUT_SECONDS = 3.0
+TILE_CENTER_FINE_MIN_POWER = 700
+TILE_CENTER_FINE_POWER = 800
+TILE_CENTER_FINE_POLL_SECONDS = 0.015
 # マネージャーと共有するリトライ通知。GPIO27緊急停止後だけ更新。
 RETRY_SIGNAL_PATH = Path(os.environ.get(
     "ROBOT_RETRY_SIGNAL", "/dev/shm/robocup_lcd_retry.signal"))
@@ -277,44 +284,98 @@ def signed_encoder_delta(current: int, previous: int) -> int:
     return ((current - previous + 2048) % 4096) - 2048
 
 
-def encoder_travel_mm(before: tuple[int, int], after: tuple[int, int]) -> float:
-    """両輪のエンコーダー差分を距離へ換算する。"""
-    counts = sum(abs(signed_encoder_delta(new, old)) for old, new in zip(before, after)) / 2.0
-    return counts * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
-
-
-def forward_base_power(clearance_mm: Optional[float], stop_mm: float,
-                       remaining_mm: float) -> int:
-    """距離に余裕のある区間を増速し、壁際とタイル中央の直前は減速する。"""
-    if (remaining_mm <= TILE_CENTER_CRAWL_MM
-            or (clearance_mm is not None and clearance_mm <= stop_mm + FRONT_APPROACH_EXTRA_MM)):
-        return NEAR_WALL_POWER
-    if (remaining_mm <= TILE_CENTER_BRAKE_MM
-            or (clearance_mm is not None and clearance_mm <= SLOWDOWN_CLEARANCE_MM)):
-        return FORWARD_APPROACH_POWER
-    return BASE_POWER
-
-
-def mix_motor_power(base_power: int, correction: int) -> tuple[int, int]:
+def mix_motor_power(
+    base_power: int,
+    correction: int,
+    *,
+    min_power: int = MIN_POWER,
+    max_power: int = MAX_POWER,
+) -> tuple[int, int]:
     """左右差を消さずに、両輪出力を許容範囲へ平行移動する。"""
     left = float(base_power - correction)
     right = float(base_power + correction)
 
     # 個別に上限へ丸めると両輪が同じ値になって補正が消えるため、
     # 左右差を保ったまま2輪をまとめて範囲内へ移動する。
-    if max(left, right) > MAX_POWER:
-        overflow = max(left, right) - MAX_POWER
+    if max(left, right) > max_power:
+        overflow = max(left, right) - max_power
         left -= overflow
         right -= overflow
-    if min(left, right) < MIN_POWER:
-        shortage = MIN_POWER - min(left, right)
+    if min(left, right) < min_power:
+        shortage = min_power - min(left, right)
         left += shortage
         right += shortage
 
     return (
-        int(np.clip(round(left), MIN_POWER, MAX_POWER)),
-        int(np.clip(round(right), MIN_POWER, MAX_POWER)),
+        int(np.clip(round(left), min_power, max_power)),
+        int(np.clip(round(right), min_power, max_power)),
     )
+
+
+_ADAPTIVE_STOP_LEAD_SECONDS = FORWARD_STOP_LEAD_SECONDS
+
+
+def adaptive_steering_limit(effective_power: float) -> int:
+    """走行出力に比例して操舵上限を自動調整する。"""
+    scaled = int(round(abs(effective_power) * STEERING_POWER_RATIO))
+    return int(np.clip(max(MAX_STEERING, scaled), MAX_STEERING, MAX_STEERING_HIGH_SPEED))
+
+
+def predict_stop_lead_mm(speed_mm_s: float) -> float:
+    """現在の実測前進速度(mm/s)から停止指令後の空走距離(mm)を先読みする。"""
+    if not math.isfinite(speed_mm_s) or speed_mm_s <= 40.0:
+        return 0.0
+    lead = speed_mm_s * _ADAPTIVE_STOP_LEAD_SECONDS + (speed_mm_s * speed_mm_s) / (2.0 * 3200.0)
+    return float(np.clip(lead, 0.0, 48.0))
+
+
+def update_adaptive_stop_lead(pre_stop_speed_mm_s: float, actual_coast_mm: float) -> None:
+    """停止後の実測空走距離から空走先読み係数をオンラインで微調整する。"""
+    global _ADAPTIVE_STOP_LEAD_SECONDS
+    if not (math.isfinite(pre_stop_speed_mm_s) and math.isfinite(actual_coast_mm)):
+        return
+    if pre_stop_speed_mm_s < 120.0 or not (0.0 <= actual_coast_mm <= 80.0):
+        return
+    measured_lead = actual_coast_mm / pre_stop_speed_mm_s
+    clamped = float(np.clip(measured_lead, 0.03, 0.16))
+    _ADAPTIVE_STOP_LEAD_SECONDS = 0.72 * _ADAPTIVE_STOP_LEAD_SECONDS + 0.28 * clamped
+
+
+def forward_base_power(
+    remaining_mm: float,
+    wall_clearance_mm: Optional[float],
+    stop_mm: float,
+    *,
+    cruise_power: int = BASE_POWER,
+    center_retry: bool = False,
+    aligning: bool = False,
+) -> tuple[int, bool]:
+    """残距離・前壁余裕から連続減速した基本出力と scaled フラグを返す。"""
+    eff_cruise = max(NEAR_WALL_POWER, int(round(cruise_power * FORWARD_POWER_SCALE)))
+    if center_retry:
+        return NEAR_WALL_POWER, False
+
+    dist_to_limit = max(0.0, float(remaining_mm))
+    if wall_clearance_mm is not None and math.isfinite(wall_clearance_mm):
+        dist_to_limit = min(dist_to_limit, max(0.0, wall_clearance_mm - stop_mm))
+
+    # 残距離に応じて v = sqrt(2 * a * d) ベースで滑らかに減速する。
+    brake_window_mm = max(FORWARD_APPROACH_WINDOW_MM, (eff_cruise / 1200.0) * 165.0)
+    if dist_to_limit <= 45.0:
+        return FORWARD_CRAWL_POWER, False
+    if dist_to_limit < brake_window_mm:
+        ratio = math.sqrt(max(0.0, (dist_to_limit - 35.0) / max(1.0, brake_window_mm - 35.0)))
+        desired_eff = FORWARD_CRAWL_POWER + ratio * (eff_cruise - FORWARD_CRAWL_POWER)
+        if aligning:
+            desired_eff = min(desired_eff, float(ALIGN_BASE_POWER * FORWARD_POWER_SCALE))
+        if wall_clearance_mm is not None and wall_clearance_mm <= SLOWDOWN_CLEARANCE_MM:
+            desired_eff = min(desired_eff, float(NEAR_WALL_POWER))
+        return int(np.clip(round(desired_eff), FORWARD_CRAWL_POWER, eff_cruise)), False
+
+    base = NEAR_WALL_POWER if (wall_clearance_mm is not None and wall_clearance_mm <= SLOWDOWN_CLEARANCE_MM) else cruise_power
+    if aligning:
+        base = min(base, ALIGN_BASE_POWER)
+    return int(base), True
 
 
 @dataclass(frozen=True)
@@ -510,7 +571,7 @@ class Motors:
             self.stopped_since = time.monotonic()
         self._last_command = command
 
-    def drive(self, left: int, right: int, force: bool = False) -> None:
+    def drive(self, left: int, right: int, force: bool = False, *, scaled: bool = True) -> None:
         # GPIOコールバックが優先して立てるラッチは、ロックの前後で調べる。
         if self._emergency.is_set() and (left != 0 or right != 0):
             return
@@ -519,11 +580,10 @@ class Motors:
                 return
             if self._emergency.is_set() and (left != 0 or right != 0):
                 return
-            # 前進・後退・壁沿い操舵は両輪が同方向。左右出力を同じ倍率で増やす。
-            # その場旋回・角度補正は逆方向の両輪指令なので元の出力を使う。
-            if left * right > 0:
-                left *= FORWARD_POWER_SCALE
-                right *= FORWARD_POWER_SCALE
+            # 巡航時のみ FORWARD_POWER_SCALE を適用し、低速微調整・減速帯・後退は実出力を維持する。
+            if scaled and left * right > 0:
+                left = int(round(left * FORWARD_POWER_SCALE))
+                right = int(round(right * FORWARD_POWER_SCALE))
             self._send_locked(left, right, force=force)
 
     def stop(self, force: bool = False) -> None:
@@ -2473,33 +2533,35 @@ def estimate_forward_motion(reference: Scan, current: Scan,
         return None
     distance_image = cv2.distanceTransform(255 - binary, cv2.DIST_L2, 3)
     mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
-    # 通常の前進はエンコーダーの±8cmを照合し、候補ごとに最も合う角度を取る。
-    minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
-    search_mm = np.arange(minimum_mm, encoder_mm + 81.0, 5.0)
-    best_scores = np.full(len(search_mm), float("inf"))
-    best_angles = np.zeros(len(search_mm))
-    min_points = max(40, len(current_xy) * 0.40)
+    candidates = []
+    rotated_candidates = []
     for angle in range(-14, 15, 2):
         radians = math.radians(angle)
         rotation = np.array([[math.cos(radians), -math.sin(radians)],
                              [math.sin(radians), math.cos(radians)]])
         rotated = current_xy @ rotation.T
-        rows = np.rint(center - (rotated[:, 1] + search_mm[:, None]) / mm_per_pixel).astype(int)
-        valid_rows = (rows >= 0) & (rows < SOURCE_SIZE)
-        rows = np.clip(rows, 0, SOURCE_SIZE - 1)
         for side_mm in (-20.0, 0.0, 20.0):
-            cols = np.rint(center + (rotated[:, 0] + side_mm) / mm_per_pixel).astype(int)
-            valid = valid_rows & ((cols >= 0) & (cols < SOURCE_SIZE))
-            cols = np.clip(cols, 0, SOURCE_SIZE - 1)
-            counts = np.count_nonzero(valid, axis=1)
-            scores = np.minimum(distance_image[rows, cols] * mm_per_pixel, 40.0)
-            averages = np.sum(scores, axis=1, where=valid, dtype=np.float64) / np.maximum(counts, 1)
-            better = (counts >= min_points) & (averages < best_scores)
-            best_scores[better] = averages[better]
-            best_angles[better] = angle
-    candidates = [(float(score), float(distance), float(angle))
-                  for score, distance, angle in zip(best_scores, search_mm, best_angles)
-                  if math.isfinite(score)]
+            px = np.rint(center + (rotated[:, 0] + side_mm) / mm_per_pixel).astype(int)
+            rotated_candidates.append((float(angle), px, rotated[:, 1],
+                                       (px >= 0) & (px < SOURCE_SIZE)))
+    # 通常は元の±8cm探索へ戻す。0mmへの誤照合で原点に留まらない。
+    minimum_mm = 0.0 if ENABLE_EXPERIMENTAL_BUMP_RECOVERY else max(0.0, encoder_mm - 80.0)
+    search_mm = np.arange(minimum_mm, encoder_mm + 81.0, 5.0)
+    for forward_mm in search_mm:
+        best_score = float("inf")
+        best_angle = 0.0
+        for angle, px, rotated_y, valid_x in rotated_candidates:
+            py = np.rint(center - (rotated_y + forward_mm) / mm_per_pixel).astype(int)
+            valid = valid_x & (py >= 0) & (py < SOURCE_SIZE)
+            if np.count_nonzero(valid) < max(40, len(current_xy) * 0.40):
+                continue
+            errors = distance_image[py[valid], px[valid]] * mm_per_pixel
+            score = float(np.mean(np.minimum(errors, 40.0)))
+            if score < best_score:
+                best_score = score
+                best_angle = angle
+        if math.isfinite(best_score):
+            candidates.append((best_score, float(forward_mm), best_angle))
     if not candidates:
         return None
     best_score, best_distance, best_angle = min(candidates)
@@ -2635,16 +2697,23 @@ def analyze_color_frame(
     silver_ratio = measure_silver_coverage(frame, roi=roi)
     hsv = cv2.cvtColor(subframe, cv2.COLOR_BGR2HSV)
     saturation, brightness = hsv[:, :, 1], hsv[:, :, 2]
+    hue = hsv[:, :, 0]
+    b_ch, g_ch, r_ch = cv2.split(subframe)
+    strict_blue = (hue >= 90) & (hue <= 135) & (saturation >= BLUE_MIN_SATURATION) & (brightness >= BLUE_MIN_VALUE)
+    warm_blue = ((hue >= 72) & (hue <= 145) & (saturation >= 28) & (brightness >= 14)
+                 & (cv2.subtract(b_ch, r_ch) >= 4) & (cv2.subtract(g_ch, b_ch) <= 6))
+    if float(np.mean(strict_blue)) >= 0.25 or float(np.mean(warm_blue)) >= 0.35:
+        return []
     shadowed = silver_ratio < SILVER_COVERAGE_THRESHOLD
     if shadowed:
-        # 銀の暗い見本では鏡面反射が広く分散する。均一な白床や黒床の小さな
-        # 反射と区別するため、無彩色の強い反射と影が併存する場合に限って補う。
-        glare = (brightness >= 225) & (saturation <= SILVER_MAX_SATURATION)
+        # 銀箔に車体底面の暗部が映り込むと、強い鏡面反射が左右端や筋状に分散する。
+        # 均一な白床(暗部不足)や黒床(強反射なし)・青タイル(青み優勢)と区別して確実に銀を拾う。
+        glare = (brightness >= 220) & (saturation <= SILVER_MAX_SATURATION + 4)
         shade = (brightness <= 105) & (saturation <= 65)
-        if (np.mean(glare) < 0.045 or np.mean(shade) < 0.15
-                or np.median(saturation) > 65):
+        if (np.mean(glare) < 0.024 or np.mean(shade) < 0.22
+                or np.median(saturation) > 55):
             return []
-    mask = cv2.inRange(hsv, (0, 0, SILVER_MIN_BRIGHTNESS), (179, SILVER_MAX_SATURATION, 255))
+    mask = cv2.inRange(hsv, (0, 0, SILVER_MIN_BRIGHTNESS), (179, SILVER_MAX_SATURATION + 4, 255))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, COLOR_MORPH_KERNEL)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, COLOR_MORPH_KERNEL)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -2652,7 +2721,8 @@ def analyze_color_frame(
         return []
     largest = max(contours, key=cv2.contourArea)
     area = cv2.contourArea(largest)
-    if area < min_area or (shadowed and area < mask.size * 0.035):
+    total_silver_area = sum(cv2.contourArea(c) for c in contours if cv2.contourArea(c) >= 250)
+    if area < min_area or (shadowed and (total_silver_area < mask.size * 0.030 or area < mask.size * 0.012)):
         return []
     bx, by, bw, bh = cv2.boundingRect(largest)
     return [{
@@ -2823,10 +2893,14 @@ def measure_blue_coverage(
         if ratio >= BLUE_COVERAGE_THRESHOLD:
             return ratio
 
-    # 暗い灰色と区別するため、青チャンネルが緑・赤より強い画素だけを加える。
+    # 銀タイルの無彩色暗部反射や黒タイル(B-R=0..2, spread<=3)は除外しつつ、
+    # 暖色LED下でわずかに緑寄り(H=72..86, G-B<=6)に映る実機の暗い青タイルを確実に捉える。
     b, g, r = cv2.split(subframe)
-    dark_blue = ((H >= 72) & (H <= 148) & (S >= 18) & (V >= 8)
-                 & (b >= g) & (cv2.subtract(b, r) >= 2))
+    blue_excess = cv2.subtract(b, r)
+    green_over_blue = cv2.subtract(g, b)
+    channel_spread = np.max(subframe, axis=2) - np.min(subframe, axis=2)
+    dark_blue = ((H >= 72) & (H <= 145) & (S >= 28) & (V >= 14)
+                 & (blue_excess >= 4) & (green_over_blue <= 6) & (channel_spread >= 5))
     blue_count = np.count_nonzero(dark_blue)
     raw_blue_ratio = blue_count / total_pixels
     if raw_blue_ratio < 0.50:
@@ -2840,8 +2914,14 @@ def measure_blue_coverage(
            for part in quadrants) < 3:
         return max(ratio, raw_blue_ratio)
 
-    glare = (~dark_blue) & (V >= max(12, 1.2 * float(np.median(V[dark_blue])))) & (S <= 105)
-    adjusted = blue_count / (total_pixels - np.count_nonzero(glare))
+    # 暗部青の彩度・青優勢が本物の青タイル水準にある場合のみ、照明の白飛び反射を分母から除外する。
+    if float(np.median(S[dark_blue])) < 38.0 or float(np.median(blue_excess[dark_blue])) < 5.0:
+        return max(ratio, raw_blue_ratio)
+    glare = (~dark_blue) & (V >= max(30, 1.15 * float(np.median(V[dark_blue])))) & (S <= 95)
+    glare_count = int(np.count_nonzero(glare))
+    if glare_count >= int(total_pixels * 0.45):
+        return max(ratio, raw_blue_ratio)
+    adjusted = blue_count / max(1, total_pixels - glare_count)
     return max(ratio, raw_blue_ratio, float(adjusted))
 
 
@@ -2850,6 +2930,8 @@ def classify_tile_frame(frame: np.ndarray, roi: tuple[float, float, float, float
                         ) -> tuple[Optional[str], float, float, float, list[dict]]:
     blue_ratio = measure_blue_coverage(frame, roi=roi)
     red_ratio = measure_red_coverage(frame, roi=roi)
+    # 銀タイルの金属反射を先に評価し、銀タイルの暗い中央反射が center_roi で青へ誤昇格するのを防ぐ。
+    silver_detections = analyze_color_frame(frame, roi=roi) if blue_ratio < blue_threshold else []
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = roi
     # 床の中央を別に評価し、周辺の反射や隣のタイルで青・黒の被覆率が下がるのを防ぐ。
@@ -2860,7 +2942,8 @@ def classify_tile_frame(frame: np.ndarray, roi: tuple[float, float, float, float
     center = frame[int(height * cy1):int(height * cy2), int(width * cx1):int(width * cx2)]
     if center.size == 0:
         center, center_roi = floor, roi
-    if blue_ratio < blue_threshold and center_roi != roi:
+    if (not silver_detections and blue_ratio >= 0.30
+            and blue_ratio < blue_threshold and center_roi != roi):
         center_blue_ratio = measure_blue_coverage(frame, roi=center_roi)
         if center_blue_ratio >= blue_threshold:
             blue_ratio = center_blue_ratio
@@ -2869,22 +2952,24 @@ def classify_tile_frame(frame: np.ndarray, roi: tuple[float, float, float, float
     dark = value <= BLACK_MAX_VALUE
     black_ratio = float(np.mean(dark & (spread <= BLACK_MAX_CHANNEL_SPREAD)))
     median_value = float(np.median(value))
-    if blue_ratio >= blue_threshold:
+    if blue_ratio >= blue_threshold and not silver_detections:
         color, detections = "blue", []
     elif red_ratio >= red_threshold:
         color, detections = "red", []
     else:
-        detections = analyze_color_frame(frame, roi=roi)
+        detections = silver_detections
         color = "silver" if detections else None
         if (color is None and float(np.mean(dark)) >= BLACK_COVERAGE_THRESHOLD
                 and black_ratio >= BLACK_NEUTRAL_COVERAGE_THRESHOLD
                 and float(np.mean(np.max(floor, axis=2) <= BLACK_MAX_VALUE)) >= BLACK_SCENE_DARK_COVERAGE_THRESHOLD
                 and median_value >= BLACK_MIN_MEDIAN_VALUE
                 and blue_ratio < BLACK_BLUE_VETO_RATIO and red_ratio < 0.10):
-            # 通常の青被覆率で落とした暗部にも、青チャンネルの優勢が残っていれば除外。
+            # 暖色LED下で G が B よりわずかに高い暗い青タイルも黒誤判定から確実に除外する。
             blue, green, red = cv2.split(center)
-            weak_blue = ((blue >= green) & (blue > red)
-                         & (spread.astype(np.int16) * 100 >= value.astype(np.int16) * 7))
+            weak_blue = (((blue >= green) & (blue > red)
+                          & (spread.astype(np.int16) * 100 >= value.astype(np.int16) * 7))
+                         | ((cv2.subtract(blue, red) >= 4) & (cv2.subtract(green, blue) <= 6)
+                            & (spread >= 5)))
             # 露出が極端に低い場合はごく小さい青みも重く扱う。
             weak_blue_limit = BLACK_BLUE_VETO_RATIO if median_value < 12.0 else 0.36
             if float(np.mean(weak_blue)) < weak_blue_limit:
@@ -3413,14 +3498,21 @@ class ColorCamera:
             return self.last_blue_tile_at
 
     def recent_blue_at(self, since: float) -> Optional[float]:
-        """Web表示と同じフレームの確定色を使う。無色の一時的な露出落ちだけは許す。"""
+        """Web表示と同じフレームの確定色を使う。1フレーム誤検出や銀タイルでの誤ラッチを除外する。"""
         cutoff = max(since, time.monotonic() - BLUE_SENSOR_MAX_AGE_SECONDS)
         with self.lock:
-            for stamp, colors in reversed(self.history):
-                if stamp < cutoff:
-                    break
-                if colors:
-                    return stamp if "blue" in colors else None
+            recent = [(stamp, colors) for stamp, colors in self.history if stamp >= cutoff]
+        if not recent:
+            return None
+        silver_hits = sum("silver" in colors for _, colors in recent)
+        blue_stamps = [stamp for stamp, colors in recent if "blue" in colors]
+        if silver_hits >= 2 and silver_hits >= len(blue_stamps):
+            return None
+        if len(blue_stamps) < 2:
+            return None
+        for stamp, colors in reversed(recent):
+            if colors:
+                return stamp if "blue" in colors else None
         return None
 
     def black_seen_since(self, since: float, *, passed_blue_at: Optional[float] = None,
@@ -3469,10 +3561,16 @@ class ColorCamera:
             # 青の直後に露出が落ち、無色や黒候補になっても停止時の青の実測を使う。
             last_colored = next((colors for _, colors in reversed(samples)
                                  if colors & {"blue", "red", "silver"}), set())
+            silver_hits = [stamp for stamp, colors in samples if "silver" in colors]
+            blue_after_stop = sum(stamp >= stopped_at for stamp, colors in samples if "blue" in colors)
+            if (len(silver_hits) >= 2 and blue_after_stop < 2
+                    and (sum(stamp >= stopped_at for stamp in silver_hits) >= 1
+                         or (reached_target and silver_hits[-1] >= stopped_at - 0.18))):
+                return ("silver",)
             for color in ("blue", "red", "silver"):
                 hits = [stamp for stamp, colors in samples if color in colors]
                 matches = color in latest or (color == "blue" and "blue" in last_colored)
-                if color == "blue" and reached_target and matches and hits:
+                if color == "blue" and reached_target and matches and len(hits) >= 2 and len(silver_hits) == 0:
                     return ("blue",)
                 if matches and (sum(stamp >= stopped_at for stamp in hits) >= 2
                                 or (reached_target and len(hits) >= 2
@@ -5048,7 +5146,7 @@ def turn_in_place(
             # 照合不能や環境の対称性があっても回り続けないための最終安全限界。
             if average_counts >= target_counts * TURN_ENCODER_SAFETY_RATIO:
                 break
-            time.sleep(CONTROL_INTERVAL_SECONDS)
+            stopping.wait(0.02)
     finally:
         motors.stop(force=True)
 
@@ -5058,9 +5156,6 @@ def turn_in_place(
         f"encoder={((accumulated_left + accumulated_right) / 2.0):.0f}/{target_counts:.0f}, "
         f"lidar={lidar_rotation}, score={lidar_score:.3f}, matches={lidar_matches}"
     )
-    _log_active_event("TURN_MOTOR_COMPLETE", direction=direction, commanded_angle_deg=angle_deg,
-                      rotation_power=power, motor_seconds=round(time.monotonic() - started, 3),
-                      finish_reason=finish_reason)
     return lidar_rotation
 
 
@@ -5278,14 +5373,16 @@ def correct_once_by_encoder(motors: Motors, lidar: MS200,
                             stopping: threading.Event, residual: float,
                             power: int, counts_per_90: float,
                             timeout_seconds: float) -> Optional[float]:
-    """1回のHough測定角を、再照合せずエンコーダーで回し切る。"""
+    """1回のLiDAR測定角を、10ms監視＋微小空走先読みでエンコーダー回し切りする。"""
     target_counts = abs(residual) / 90.0 * counts_per_90
+    coast_lead_counts = min(target_counts * 0.25, 22.0 if abs(residual) <= 8.0 else 38.0)
+    stop_threshold = max(8.0, target_counts - coast_lead_counts)
     previous_left, previous_right = motors.encoder_pair()
     accumulated = 0.0
     # 残差が負なら左旋回不足。左輪正・右輪負で不足を補う。
     left_power = power if residual < 0 else -power
     deadline = time.monotonic() + timeout_seconds * max(1.0, abs(residual) / 90.0)
-    motors.drive(left_power, -left_power, force=True)
+    motors.drive(left_power, -left_power, force=True, scaled=False)
     try:
         while not stopping.is_set():
             check_lidar(lidar, lidar.snapshot())
@@ -5298,10 +5395,18 @@ def correct_once_by_encoder(motors: Motors, lidar: MS200,
                 + abs(signed_encoder_delta(right, previous_right))
             ) / 2.0
             previous_left, previous_right = left, right
-            if accumulated >= target_counts:
+            if accumulated >= stop_threshold:
+                motors.stop(force=True)
+                stopping.wait(0.04)
+                if not stopping.is_set():
+                    final_left, final_right = motors.encoder_pair()
+                    accumulated += (
+                        abs(signed_encoder_delta(final_left, previous_left))
+                        + abs(signed_encoder_delta(final_right, previous_right))
+                    ) / 2.0
                 magnitude = accumulated / counts_per_90 * 90.0
                 return magnitude if residual < 0 else -magnitude
-            stopping.wait(CONTROL_INTERVAL_SECONDS)
+            stopping.wait(0.01)
         return None
     finally:
         motors.stop(force=True)
@@ -5332,10 +5437,8 @@ def align_to_expected_scan(motors: Motors, lidar: MS200, view: SharedView,
         samples = []
         diagnostics = []
         near_wall = False
-        interval = POINT_LIFETIME_SECONDS + 0.05
-        for sample_index in range(2):
-            # 旋回後に既に静止した時間を最初の測定に使う。2回目は独立観測を待つ。
-            stopping.wait(remaining_stop_settle(motors, interval) if sample_index == 0 else interval)
+        for _ in range(2):
+            stopping.wait(POINT_LIFETIME_SECONDS + 0.05)
             if stopping.is_set():
                 return False
             scan = lidar.snapshot()
@@ -5450,32 +5553,6 @@ def forward_wall_angle(scan: Scan, fallback: Optional[tuple] = None) -> tuple[Op
     return fallback if fallback is not None else measure_sidewall_parallel_unlimited(scan)
 
 
-def transverse_wall_pair_angle(scan: Scan) -> Optional[float]:
-    """車体の前後で中央を横切る壁が同じ傾きの場合に方位を求める。"""
-    center = SOURCE_SIZE // 2
-    mm_per_pixel = REAL_SIZE_MM / SOURCE_SIZE
-    front, rear = [], []
-    for x1, y1, x2, y2 in pipeline_for_scan(scan).lines:
-        left, right = sorted((x1, x2))
-        if min(center - left, right - center) * mm_per_pixel < 40.0:
-            continue
-        slope = (y2 - y1) / (x2 - x1)
-        angle = math.degrees(math.atan(slope))
-        y_at_center = y1 + (center - x1) * slope
-        depth = (center - y_at_center) * mm_per_pixel
-        if abs(angle) > 20.0 or not 115.0 <= abs(depth) <= 800.0:
-            continue
-        (front if depth > 0 else rear).append((abs(depth), angle))
-
-    if not front or not rear:
-        return None
-    front_angle = min(front)[1]
-    rear_angle = min(rear)[1]
-    if abs(front_angle - rear_angle) > FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG:
-        return None
-    return (front_angle + rear_angle) / 2.0
-
-
 def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], dict]:
     """全距離の生LiDAR点群から側壁の角度を求める（Hough直線数に依存しない）。
 
@@ -5559,13 +5636,156 @@ def measure_sidewall_parallel_unlimited(scan: Scan) -> tuple[Optional[float], di
         diagnostics["reason"] = "距離制限なしでも信頼できる側壁が見つからない"
         return None, diagnostics
     if len(estimates) == 2 and abs(estimates[0][0] - estimates[1][0]) > 5.0:
+        # 片方が長く強い本壁、もう片方が短い角・出入口ノイズの場合は強い本壁を採用する。
+        strong, weak = (estimates[0], estimates[1]) if estimates[0][1] >= estimates[1][1] else (estimates[1], estimates[0])
+        if strong[1] >= max(14, int(weak[1] * 1.8)) and strong[2] >= weak[2] * 1.35:
+            diagnostics["selected_dominant_side"] = strong[3]
+            diagnostics["angle_deg"] = round(strong[0], 2)
+            return float(strong[0]), diagnostics
         diagnostics["reason"] = "左右の側壁角度が一致せず未確定"
         return None, diagnostics
     angles = [v[0] for v in estimates]
     weights = [v[1] for v in estimates]
     angle = float(np.average(angles, weights=weights))
-    diagnostics["angle_deg"] = round(angle,2)
+    diagnostics["angle_deg"] = round(angle, 2)
+    diagnostics["total_inliers"] = int(sum(weights))
     return angle, diagnostics
+
+
+def measure_orthogonal_wall_angle_unlimited(scan: Scan) -> tuple[Optional[float], dict]:
+    """全有効距離の生LiDAR点群から、進行方向に垂直な前後横壁の傾き角を求める。
+
+    前後横壁は y = m*x + b となるため、側壁の x = m_s*y + b_s と符号を揃えた
+    angle = atan(-m) を返す（正なら車体が左へ傾き、右旋回で平行になる）。
+    """
+    diagnostics: dict = {"source": "RAW_LIDAR_UNLIMITED_ORTHOGONAL", "walls": {}}
+    if len(scan.points) < TILE_PARALLEL_MIN_INLIERS:
+        diagnostics["reason"] = "前後横壁の傾き推定に十分なLiDAR点群がない"
+        return None, diagnostics
+    polar = np.asarray(scan.points, dtype=np.float32)
+    mask = np.isfinite(polar[:, 0]) & np.isfinite(polar[:, 1]) & (polar[:, 1] > ROBOT_RADIUS_MM + 25.0)
+    valid = polar[mask]
+    if len(valid) < TILE_PARALLEL_MIN_INLIERS:
+        diagnostics["reason"] = "有効距離の点群が少ない"
+        return None, diagnostics
+    xy = polar_to_xy(valid)
+    estimates: list[tuple[float, int, float, str]] = []
+    rng = np.random.default_rng(20261213)
+    for wall_name, sign in (("front", 1), ("rear", -1)):
+        zone = xy[xy[:, 1] * sign > ROBOT_RADIUS_MM + 25.0]
+        if len(zone) > 260:
+            zone = zone[np.linspace(0, len(zone) - 1, 260, dtype=int)]
+        if len(zone) < TILE_PARALLEL_MIN_INLIERS:
+            diagnostics["walls"][wall_name] = "no_points"
+            continue
+        best = None
+        fitted_groups: set[bytes] = set()
+        for _ in range(min(220, max(100, 3 * len(zone)))):
+            i, j = rng.integers(0, len(zone), 2)
+            if i == j:
+                continue
+            x1, y1 = map(float, zone[i])
+            x2, y2 = map(float, zone[j])
+            dx = x2 - x1
+            if abs(dx) < TILE_PARALLEL_ORTHOGONAL_MIN_SPAN_MM:
+                continue
+            slope = (y2 - y1) / dx
+            if abs(slope) > math.tan(math.radians(30.0)):
+                continue
+            intercept = y1 - slope * x1
+            if intercept * sign <= ROBOT_RADIUS_MM + 20.0:
+                continue
+            residual = np.abs(zone[:, 1] - (slope * zone[:, 0] + intercept)) / math.hypot(1.0, slope)
+            inside = residual <= TILE_PARALLEL_INLIER_MM
+            n = int(inside.sum())
+            if n < TILE_PARALLEL_MIN_INLIERS:
+                continue
+            inliers = zone[inside]
+            span = float(np.ptp(inliers[:, 0]))
+            if span < TILE_PARALLEL_ORTHOGONAL_MIN_SPAN_MM:
+                continue
+            group = inside.tobytes()
+            if group in fitted_groups:
+                continue
+            fitted_groups.add(group)
+            fitted = np.polyfit(inliers[:, 0], inliers[:, 1], 1)
+            slope_refined, intercept_refined = map(float, fitted)
+            if abs(slope_refined) > math.tan(math.radians(30.0)):
+                continue
+            error = float(np.median(np.abs(inliers[:, 1] - (slope_refined * inliers[:, 0] + intercept_refined))))
+            if error > 14.0:
+                continue
+            merit = n * 2.0 + min(span, 1500.0) / 180.0 - error / 4.0 - abs(intercept_refined) / 600.0
+            angle = math.degrees(math.atan(-slope_refined))
+            candidate = (merit, angle, n, span, abs(intercept_refined) / math.hypot(1.0, slope_refined))
+            if best is None or merit > best[0]:
+                best = candidate
+        if best is None:
+            diagnostics["walls"][wall_name] = "insufficient_consistent_wall"
+            continue
+        _, angle, inliers, span, distance_mm = best
+        diagnostics["walls"][wall_name] = {
+            "angle_deg": round(angle, 2),
+            "inliers": inliers,
+            "span_mm": round(span, 1),
+            "distance_mm": round(distance_mm, 1),
+        }
+        estimates.append((angle, inliers, span, wall_name))
+    if not estimates:
+        diagnostics["reason"] = "無制限距離でも信頼できる前後横壁が見つからない"
+        return None, diagnostics
+    if len(estimates) == 2 and abs(estimates[0][0] - estimates[1][0]) > 5.0:
+        strong, weak = (estimates[0], estimates[1]) if estimates[0][1] >= estimates[1][1] else (estimates[1], estimates[0])
+        if strong[1] >= max(12, int(weak[1] * 1.6)):
+            diagnostics["selected_dominant_wall"] = strong[3]
+            diagnostics["angle_deg"] = round(strong[0], 2)
+            diagnostics["total_inliers"] = int(strong[1])
+            return float(strong[0]), diagnostics
+        diagnostics["reason"] = "前後の横壁角度が一致せず未確定"
+        return None, diagnostics
+    angles = [v[0] for v in estimates]
+    weights = [v[1] for v in estimates]
+    angle = float(np.average(angles, weights=weights))
+    diagnostics["angle_deg"] = round(angle, 2)
+    diagnostics["total_inliers"] = int(sum(weights))
+    return angle, diagnostics
+
+
+def measure_tilt_angle_unlimited(scan: Scan) -> tuple[Optional[float], dict]:
+    """全有効距離の生LiDAR点群から側壁と前後横壁を統合して左右の傾き角を求める。"""
+    side_angle, side_diag = measure_sidewall_parallel_unlimited(scan)
+    orth_angle, orth_diag = measure_orthogonal_wall_angle_unlimited(scan)
+    diagnostics: dict = {
+        "source": "RAW_LIDAR_UNLIMITED_360_TILT",
+        "sidewall": side_diag,
+        "orthogonal": orth_diag,
+    }
+    if side_angle is not None and orth_angle is not None:
+        side_w = max(1, int(side_diag.get("total_inliers", 10)))
+        orth_w = max(1, int(orth_diag.get("total_inliers", 10)))
+        if abs(side_angle - orth_angle) <= 5.0:
+            merged = float((side_angle * side_w + orth_angle * orth_w) / (side_w + orth_w))
+            diagnostics["mode"] = "sidewall+orthogonal"
+            diagnostics["angle_deg"] = round(merged, 2)
+            return merged, diagnostics
+        # 角度が乖離する場合は支持点数の多い側を採用（同程度なら側壁優先）
+        if orth_w >= int(side_w * 1.5):
+            diagnostics["mode"] = "orthogonal_dominant"
+            diagnostics["angle_deg"] = round(orth_angle, 2)
+            return orth_angle, diagnostics
+        diagnostics["mode"] = "sidewall_dominant"
+        diagnostics["angle_deg"] = round(side_angle, 2)
+        return side_angle, diagnostics
+    if side_angle is not None:
+        diagnostics["mode"] = "sidewall_only"
+        diagnostics["angle_deg"] = round(side_angle, 2)
+        return side_angle, diagnostics
+    if orth_angle is not None:
+        diagnostics["mode"] = "orthogonal_only"
+        diagnostics["angle_deg"] = round(orth_angle, 2)
+        return orth_angle, diagnostics
+    diagnostics["reason"] = "無制限距離で側壁・前後横壁のいずれも傾き未確定"
+    return None, diagnostics
 
 
 def estimate_tile_center_unlimited(scan: Scan) -> tuple[dict[str, Optional[float]], dict]:
@@ -5667,67 +5887,113 @@ def _calibrate_inner_width_from_sides(across: np.ndarray, along: np.ndarray) -> 
     return None
 
 
-def _measure_side_zone_transverse_walls(across: np.ndarray, along: np.ndarray) -> dict[str, dict]:
-    """進行方向から左右の空間にある「前後境界と平行な横壁」を360度周囲から検出する。
+def _extract_transverse_clusters(
+    signed_along: np.ndarray,
+    across: np.ndarray,
+    *,
+    min_dist: float,
+    min_points: int = POST_TURN_CENTER_MIN_POINTS,
+    min_span: float = POST_TURN_CENTER_MIN_SPAN_MM,
+    max_std: float = POST_TURN_CENTER_MAX_STD_MM,
+    require_center_band: bool = False,
+) -> list[dict]:
+    """距離上限なしで、進行方向に垂直な横壁クラスタをすべて抽出する。"""
+    mask = signed_along >= min_dist
+    u = signed_along[mask]
+    v = across[mask]
+    if len(u) < min_points:
+        return []
+    order = np.argsort(u)
+    u, v = u[order], v[order]
+    clusters: list[dict] = []
+    used_until = -1.0
+    i = 0
+    n_pts = len(u)
+    while i < n_pts:
+        if u[i] <= used_until:
+            i += 1
+            continue
+        end = int(np.searchsorted(u, u[i] + POST_TURN_CENTER_WALL_BAND_MM, side="right"))
+        if end - i < min_points:
+            i += 1
+            continue
+        v_win = v[i:end]
+        if float(np.ptp(v_win)) < min_span:
+            i += 1
+            continue
+        if require_center_band and int(np.sum(np.abs(v_win) <= POST_TURN_CENTER_CENTER_BAND_MM)) < 2:
+            i += 1
+            continue
+        seed = float(np.median(u[i:end]))
+        inlier = np.abs(u - seed) <= (POST_TURN_CENTER_WALL_BAND_MM / 2.0)
+        u_in = u[inlier]
+        v_in = v[inlier]
+        if len(u_in) < min_points:
+            i += 1
+            continue
+        span = float(np.ptp(v_in))
+        std = float(np.std(u_in))
+        if span < min_span or std > max_std:
+            i += 1
+            continue
+        if require_center_band and int(np.sum(np.abs(v_in) <= POST_TURN_CENTER_CENTER_BAND_MM)) < 2:
+            i += 1
+            continue
+        dist = float(np.median(u_in))
+        clusters.append({
+            "distance_mm": dist,
+            "points": int(len(u_in)),
+            "span_mm": round(span, 1),
+            "std_mm": round(std, 1),
+        })
+        used_until = dist + POST_TURN_CENTER_WALL_BAND_MM * 1.4
+        i = int(np.searchsorted(u, used_until, side="right"))
+    return clusters
+
+
+def _measure_side_zone_transverse_walls(across: np.ndarray, along: np.ndarray) -> dict[str, list[dict]]:
+    """進行方向から左右の空間にある「前後境界と平行な横壁」を距離上限なしで360度周囲から検出する。
 
     横壁の前後位置(along)のみを取得し、左右位置(across)のずれは一切使わない。
     """
-    result: dict[str, dict] = {}
+    result: dict[str, list[dict]] = {"front": [], "rear": []}
     min_dist = ROBOT_RADIUS_MM + 25.0
-    max_dist = 235.0
     for name, sign in (("front", 1), ("rear", -1)):
         signed_along = along * sign
-        best: Optional[tuple[int, dict]] = None
+        found: list[dict] = []
         for side_sign in (-1, 1):
-            mask = (
-                (across * side_sign >= 125.0)
-                & (across * side_sign <= 480.0)
-                & (signed_along >= min_dist)
-                & (signed_along <= max_dist)
-            )
-            u = signed_along[mask]
-            v = across[mask]
-            if len(u) < POST_TURN_CENTER_MIN_POINTS:
+            side_mask = (across * side_sign >= 115.0) & (signed_along >= min_dist)
+            if int(side_mask.sum()) < POST_TURN_CENTER_MIN_POINTS:
                 continue
-            order = np.argsort(u)
-            u, v = u[order], v[order]
-            for i in range(len(u)):
-                end = int(np.searchsorted(u, u[i] + 28.0, side="right"))
-                if end - i < POST_TURN_CENTER_MIN_POINTS:
-                    continue
-                v_win = v[i:end]
-                if float(np.ptp(v_win)) < 75.0:
-                    continue
-                seed = float(np.median(u[i:end]))
-                inlier = np.abs(u - seed) <= 14.0
-                u_in = u[inlier]
-                v_in = v[inlier]
-                if len(u_in) < POST_TURN_CENTER_MIN_POINTS:
-                    continue
-                span = float(np.ptp(v_in))
-                std = float(np.std(u_in))
-                if span < 75.0 or std > 10.0:
-                    continue
-                cand = {
-                    "distance_mm": float(np.median(u_in)),
-                    "points": int(len(u_in)),
-                    "span_mm": round(span, 1),
-                    "std_mm": round(std, 1),
-                }
-                if best is None or cand["points"] > best[0]:
-                    best = (cand["points"], cand)
-                break
-        if best is not None:
-            result[name] = best[1]
+            clusters = _extract_transverse_clusters(
+                signed_along[side_mask],
+                across[side_mask],
+                min_dist=min_dist,
+                min_points=POST_TURN_CENTER_MIN_POINTS,
+                min_span=70.0,
+                max_std=12.0,
+                require_center_band=False,
+            )
+            for cand in clusters:
+                cand["zone"] = "right" if side_sign > 0 else "left"
+                found.append(cand)
+        found.sort(key=lambda item: item["distance_mm"])
+        result[name] = found
     return result
 
 
 def measure_post_turn_front_rear_walls(scan: Scan) -> tuple[dict[str, dict], Optional[float], dict]:
-    """生LiDAR全周囲から、進行方向に垂直な前後壁・周囲横壁の前後距離を測る。
+    """生LiDAR全有効距離（無制限）から、進行方向に垂直な前後壁・周囲横壁の前後距離を測る。
 
     進行方向から見た左右のずれは無視し、前後の位置情報のみを抽出する。
     """
-    diagnostics: dict = {"source": "LIDAR_LONGITUDINAL_SURROUND", "walls": {}, "side_transverse": {}}
+    diagnostics: dict = {
+        "source": "LIDAR_LONGITUDINAL_UNLIMITED_360",
+        "walls": {},
+        "side_transverse": {},
+        "all_front_count": 0,
+        "all_rear_count": 0,
+    }
     polar = np.asarray(scan.points, dtype=np.float32)
     if len(polar) == 0:
         diagnostics["reason"] = "LiDAR点群なし"
@@ -5737,10 +6003,12 @@ def measure_post_turn_front_rear_walls(scan: Scan) -> tuple[dict[str, dict], Opt
     if len(xy) < POST_TURN_CENTER_MIN_POINTS:
         diagnostics["reason"] = "有効点群が不足"
         return {}, None, diagnostics
-    angle, _ = measure_sidewall_parallel_unlimited(scan)
+    # 無制限距離の側壁＋前後横壁から傾き角を求め、水平補正してから前後距離を測る。
+    angle, tilt_diag = measure_tilt_angle_unlimited(scan)
     diagnostics["sidewall_angle_deg"] = None if angle is None else round(angle, 2)
-    if angle is not None and abs(angle) > 20.0:
-        diagnostics["reason"] = f"側壁角が大きすぎる: {angle:.1f}deg"
+    diagnostics["tilt_mode"] = tilt_diag.get("mode")
+    if angle is not None and abs(angle) > 25.0:
+        diagnostics["reason"] = f"車体傾きが大きすぎる: {angle:.1f}deg"
         return {}, angle, diagnostics
     radians = math.radians(0.0 if angle is None else angle)
     across = xy[:, 0] * math.cos(radians) - xy[:, 1] * math.sin(radians)
@@ -5751,86 +6019,91 @@ def measure_post_turn_front_rear_walls(scan: Scan) -> tuple[dict[str, dict], Opt
         diagnostics["calibrated_inner_width_mm"] = round(side_width, 1)
     walls: dict[str, dict] = {}
     min_dist = ROBOT_RADIUS_MM + 25.0
+    all_front: list[dict] = []
+    all_rear: list[dict] = []
     for name, sign in (("front", 1), ("rear", -1)):
         signed_along = along * sign
-        mask = (
-            (np.abs(across) <= POST_TURN_CENTER_CORRIDOR_HALF_MM)
-            & (signed_along >= min_dist)
-            & (signed_along <= POST_TURN_CENTER_MAX_RANGE_MM)
+        corridor_mask = (np.abs(across) <= POST_TURN_CENTER_CORRIDOR_HALF_MM) & (signed_along >= min_dist)
+        if POST_TURN_CENTER_MAX_RANGE_MM is not None:
+            corridor_mask &= signed_along <= POST_TURN_CENTER_MAX_RANGE_MM
+        clusters = _extract_transverse_clusters(
+            signed_along[corridor_mask],
+            across[corridor_mask],
+            min_dist=min_dist,
+            min_points=POST_TURN_CENTER_MIN_POINTS,
+            min_span=POST_TURN_CENTER_MIN_SPAN_MM,
+            max_std=POST_TURN_CENTER_MAX_STD_MM,
+            require_center_band=True,
         )
-        u = signed_along[mask]
-        v = across[mask]
-        if len(u) < POST_TURN_CENTER_MIN_POINTS:
-            continue
-        order = np.argsort(u)
-        u, v = u[order], v[order]
-        for i in range(len(u)):
-            end = int(np.searchsorted(u, u[i] + POST_TURN_CENTER_WALL_BAND_MM, side="right"))
-            if end - i < POST_TURN_CENTER_MIN_POINTS:
-                continue
-            v_win = v[i:end]
-            if float(np.ptp(v_win)) < POST_TURN_CENTER_MIN_SPAN_MM:
-                continue
-            if int(np.sum(np.abs(v_win) <= POST_TURN_CENTER_CENTER_BAND_MM)) < 2:
-                continue
-            seed = float(np.median(u[i:end]))
-            inlier = np.abs(u - seed) <= (POST_TURN_CENTER_WALL_BAND_MM / 2.0)
-            u_in = u[inlier]
-            v_in = v[inlier]
-            if len(u_in) < POST_TURN_CENTER_MIN_POINTS:
-                continue
-            span = float(np.ptp(v_in))
-            std = float(np.std(u_in))
-            center_pts = int(np.sum(np.abs(v_in) <= POST_TURN_CENTER_CENTER_BAND_MM))
-            if (span < POST_TURN_CENTER_MIN_SPAN_MM
-                    or std > POST_TURN_CENTER_MAX_STD_MM
-                    or center_pts < 2):
-                continue
-            dist = float(np.median(u_in))
-            walls[name] = {
-                "distance_mm": dist,
-                "points": int(len(u_in)),
-                "span_mm": round(span, 1),
-                "std_mm": round(std, 1),
-            }
+        if clusters:
+            nearest = clusters[0]
+            walls[name] = nearest
             diagnostics["walls"][name] = {
-                "distance_mm": round(dist, 1),
-                "points": int(len(u_in)),
-                "span_mm": round(span, 1),
-                "std_mm": round(std, 1),
+                "distance_mm": round(nearest["distance_mm"], 1),
+                "points": nearest["points"],
+                "span_mm": nearest["span_mm"],
+                "std_mm": nearest["std_mm"],
             }
-            break
+            for item in clusters:
+                tagged = dict(item, source="corridor")
+                if name == "front":
+                    all_front.append(tagged)
+                else:
+                    all_rear.append(tagged)
     side_transverse = _measure_side_zone_transverse_walls(across, along)
-    for name, info in side_transverse.items():
-        walls[f"side_{name}"] = info
-        diagnostics["side_transverse"][name] = {
-            "distance_mm": round(info["distance_mm"], 1),
-            "points": info["points"],
-            "span_mm": info["span_mm"],
-            "std_mm": info["std_mm"],
-        }
+    for name in ("front", "rear"):
+        side_list = side_transverse.get(name, [])
+        if side_list:
+            walls[f"side_{name}"] = side_list[0]
+            diagnostics["side_transverse"][name] = {
+                "distance_mm": round(side_list[0]["distance_mm"], 1),
+                "points": side_list[0]["points"],
+                "span_mm": side_list[0]["span_mm"],
+                "std_mm": side_list[0]["std_mm"],
+                "clusters": len(side_list),
+            }
+            for item in side_list:
+                tagged = dict(item, source=f"side_{item.get('zone', 'any')}")
+                if name == "front":
+                    all_front.append(tagged)
+                else:
+                    all_rear.append(tagged)
+    walls["_all_front"] = {"clusters": all_front}
+    walls["_all_rear"] = {"clusters": all_rear}
+    diagnostics["all_front_count"] = len(all_front)
+    diagnostics["all_rear_count"] = len(all_rear)
     return walls, angle, diagnostics
 
 
-def estimate_post_turn_longitudinal_center(scan: Scan) -> tuple[Optional[float], dict]:
-    """LiDAR全周囲から現在タイル中心に対する「前後のずれ y_mm のみ」を求める（左右ずれは無視）。
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    order = np.argsort(values)
+    v_sorted = np.asarray(values, dtype=np.float64)[order]
+    w_sorted = np.asarray(weights, dtype=np.float64)[order]
+    cumulative = np.cumsum(w_sorted)
+    cutoff = 0.5 * float(cumulative[-1])
+    idx = int(np.searchsorted(cumulative, cutoff))
+    return float(v_sorted[min(idx, len(v_sorted) - 1)])
 
-    y_mm > 0 は進行方向側へ前寄り（前進量を短く補正）、
-    y_mm < 0 は後壁側へ後ろ寄り（前進量を長く補正）。
-    30cm/32cmのタイル幅差や壁厚にも対応し、直前後壁・周囲横壁から前後ずれを算出する。
+
+def estimate_post_turn_longitudinal_center(scan: Scan) -> tuple[Optional[float], dict]:
+    """全有効距離（無制限）LiDARから目標タイル中央に対する「前後ずれ y_mm」を求める。
+
+    y_mm > 0 は進行方向側へ前寄り（後退微調整／次前進量を短縮）、
+    y_mm < 0 は後壁側へ後ろ寄り（前進微調整／次前進量を延長）。
+    直前後壁だけでなく左右空間の遠方横壁まで無制限距離で統合し、タイルピッチ誤差も自動校正する。
     """
     walls, _, diagnostics = measure_post_turn_front_rear_walls(scan)
     if "reason" in diagnostics:
         return None, diagnostics
     front = walls.get("front")
     rear = walls.get("rear")
-    side_front = walls.get("side_front")
-    side_rear = walls.get("side_rear")
+    all_front: list[dict] = walls.get("_all_front", {}).get("clusters", [])
+    all_rear: list[dict] = walls.get("_all_rear", {}).get("clusters", [])
     half_inner, est_pitch, wall_thick = _maze_tile_geometry()
     diagnostics["half_inner_mm"] = round(half_inner, 1)
     diagnostics["est_pitch_mm"] = round(est_pitch, 1)
 
-    # 1) 直前・直後の両壁が検出できた場合：1タイルまたは複数タイル先の壁から前後ずれを算出
+    # 1) 直前・直後の対向ペア（無制限距離）：1タイルは幅無関係、複数タイルは実測ピッチで誤差相殺
     if front is not None and rear is not None:
         d_front = front["distance_mm"]
         d_rear = rear["distance_mm"]
@@ -5854,8 +6127,10 @@ def estimate_post_turn_longitudinal_center(scan: Scan) -> tuple[Optional[float],
                 n_front = int(round((d_front + wall_thick / 2.0) / measured_pitch - 0.5))
                 n_rear = int(round((d_rear + wall_thick / 2.0) / measured_pitch - 0.5))
                 if n_front >= 0 and n_rear >= 0 and (n_front + n_rear + 1) == total_tiles:
+                    if total_tiles <= 6 and abs(measured_pitch - est_pitch) <= 22.0:
+                        _update_maze_inner_width(measured_pitch - wall_thick)
                     y_offset = ((d_rear - d_front) - (n_rear - n_front) * measured_pitch) / 2.0
-                    diagnostics["mode"] = "front+rear"
+                    diagnostics["mode"] = "front+rear_unlimited"
                     diagnostics["n_front"] = n_front
                     diagnostics["n_rear"] = n_rear
                     diagnostics["y_mm"] = round(y_offset, 1)
@@ -5864,71 +6139,107 @@ def estimate_post_turn_longitudinal_center(scan: Scan) -> tuple[Optional[float],
                     diagnostics["reason"] = f"前後中心ずれが上限超過: {y_offset:+.1f}mm"
                     return None, diagnostics
 
-    # 2) 現在タイル境界の前後ペア（直前/直後 または 左右空間に見える前後境界横壁の組み合わせ）
-    front_0 = (front["distance_mm"] if front is not None and front["distance_mm"] <= 235.0
-               else (side_front["distance_mm"] if side_front is not None else None))
-    rear_0 = (rear["distance_mm"] if rear is not None and rear["distance_mm"] <= 235.0
-              else (side_rear["distance_mm"] if side_rear is not None else None))
-    if front_0 is not None and rear_0 is not None and 220.0 <= (front_0 + rear_0) <= 360.0:
-        y_offset = (rear_0 - front_0) / 2.0
-        diagnostics["mode"] = "surround_front+rear"
+    # 2) 全周囲（直前後＋左右空間の無制限横壁）から前後ペアを探索し、ピッチ校正済み前後ずれを統合
+    pair_estimates: list[float] = []
+    pair_weights: list[float] = []
+    for f_wall in all_front:
+        d_f = f_wall["distance_mm"]
+        for r_wall in all_rear:
+            d_r = r_wall["distance_mm"]
+            total = d_f + d_r
+            total_tiles = int(round((total + wall_thick) / est_pitch))
+            if total_tiles == 1 and 220.0 <= total <= 360.0:
+                _update_maze_inner_width(total)
+                y_cand = (d_r - d_f) / 2.0
+                if abs(y_cand) <= POST_TURN_CENTER_MAX_ADJUST_MM:
+                    w = float(min(f_wall["points"], r_wall["points"])) * (
+                        3.5 if f_wall.get("source") == "corridor" or r_wall.get("source") == "corridor" else 2.2
+                    )
+                    pair_estimates.append(y_cand)
+                    pair_weights.append(w)
+            elif total_tiles >= 2:
+                m_pitch = (total + wall_thick) / total_tiles
+                if not (282.0 <= m_pitch <= 338.0):
+                    continue
+                n_f = int(round((d_f + wall_thick / 2.0) / m_pitch - 0.5))
+                n_r = int(round((d_r + wall_thick / 2.0) / m_pitch - 0.5))
+                if n_f >= 0 and n_r >= 0 and (n_f + n_r + 1) == total_tiles:
+                    if total_tiles <= 5 and abs(m_pitch - est_pitch) <= 22.0:
+                        _update_maze_inner_width(m_pitch - wall_thick)
+                    y_cand = ((d_r - d_f) - (n_r - n_f) * m_pitch) / 2.0
+                    if abs(y_cand) <= POST_TURN_CENTER_MAX_ADJUST_MM:
+                        w = float(min(f_wall["points"], r_wall["points"])) / (1.0 + 0.35 * (n_f + n_r))
+                        pair_estimates.append(y_cand)
+                        pair_weights.append(w)
+    if pair_estimates:
+        med = _weighted_median(pair_estimates, pair_weights)
+        in_v = [v for v in pair_estimates if abs(v - med) <= 28.0]
+        in_w = [w for v, w in zip(pair_estimates, pair_weights) if abs(v - med) <= 28.0]
+        y_offset = _weighted_median(in_v, in_w) if in_v else med
+        diagnostics["mode"] = "unlimited_360_pairs"
+        diagnostics["pair_count"] = len(in_v)
         diagnostics["y_mm"] = round(y_offset, 1)
         if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
             return y_offset, diagnostics
-        diagnostics["reason"] = f"周囲前後ペアのずれが上限超過: {y_offset:+.1f}mm"
+
+    # 3) 片側開放時：全有効距離（距離上限なし）の横壁クラスタ群からタイル格子位相のコンセンサスを算出
+    # 同一方向に複数タイルの横壁が見える場合は、隣接間隔から実測ピッチも補正する。
+    same_side_pitches: list[float] = []
+    for group in (all_front, all_rear):
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                delta_d = abs(group[j]["distance_mm"] - group[i]["distance_mm"])
+                k_diff = int(round(delta_d / est_pitch))
+                if 1 <= k_diff <= 4:
+                    cand_p = delta_d / k_diff
+                    if 285.0 <= cand_p <= 335.0 and abs(cand_p - est_pitch) <= 22.0:
+                        same_side_pitches.append(cand_p)
+    used_pitch = float(np.median(same_side_pitches)) if same_side_pitches else est_pitch
+    used_half_inner = max(125.0, min(168.0, (used_pitch - wall_thick) / 2.0)) if same_side_pitches else half_inner
+    pitch_calibrated = (_MAZE_INNER_WIDTH_MM is not None) or bool(same_side_pitches)
+    if same_side_pitches:
+        diagnostics["same_side_pitch_mm"] = round(used_pitch, 1)
+
+    single_estimates: list[float] = []
+    single_weights: list[float] = []
+    for direction_sign, group in ((1, all_front), (-1, all_rear)):
+        for wall in group:
+            d = wall["distance_mm"]
+            if (POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM is not None
+                    and d > POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM):
+                continue
+            if wall.get("source") == "corridor":
+                if (wall["points"] < POST_TURN_CENTER_SINGLE_MIN_POINTS
+                        or wall["span_mm"] < POST_TURN_CENTER_SINGLE_MIN_SPAN_MM
+                        or wall["std_mm"] > POST_TURN_CENTER_SINGLE_MAX_STD_MM):
+                    continue
+            n_tiles = max(0, int(round((d - used_half_inner) / used_pitch)))
+            # ピッチ未校正の初期状態では遠方単独壁(n>=2)の累積ピッチ誤差で誤補正しない。
+            if not pitch_calibrated and n_tiles >= 2:
+                continue
+            expected = used_half_inner + n_tiles * used_pitch
+            y_cand = (expected - d) if direction_sign > 0 else (d - expected)
+            if abs(y_cand) > POST_TURN_CENTER_MAX_ADJUST_MM:
+                continue
+            base_w = float(wall["points"]) * (1.6 if wall.get("source") == "corridor" else 1.0)
+            # 現在タイル壁(n=0)はピッチ誤差0のため最優先、遠方壁もピッチ校正後は無制限で活用
+            weight = base_w / (1.0 + 0.55 * n_tiles)
+            single_estimates.append(y_cand)
+            single_weights.append(weight)
+    if single_estimates:
+        med = _weighted_median(single_estimates, single_weights)
+        in_v = [v for v in single_estimates if abs(v - med) <= 28.0]
+        in_w = [w for v, w in zip(single_estimates, single_weights) if abs(v - med) <= 28.0]
+        y_offset = _weighted_median(in_v, in_w) if in_v else med
+        diagnostics["mode"] = "unlimited_single_consensus"
+        diagnostics["wall_count"] = len(in_v)
+        diagnostics["y_mm"] = round(y_offset, 1)
+        if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
+            return y_offset, diagnostics
+        diagnostics["reason"] = f"無制限前後ずれが上限超過: {y_offset:+.1f}mm"
         return None, diagnostics
 
-    # 3) 後壁のみ検出（前方開放時）：近距離(0〜2タイル後方・900mm以内)の明確な後壁を採用
-    if rear is not None and rear["distance_mm"] <= POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM:
-        d_rear = rear["distance_mm"]
-        n_rear = int(round((d_rear - half_inner) / est_pitch))
-        if (0 <= n_rear <= 2
-                and rear["points"] >= POST_TURN_CENTER_SINGLE_MIN_POINTS
-                and rear["span_mm"] >= POST_TURN_CENTER_SINGLE_MIN_SPAN_MM
-                and rear["std_mm"] <= POST_TURN_CENTER_SINGLE_MAX_STD_MM):
-            expected_rear = half_inner + n_rear * est_pitch
-            y_offset = d_rear - expected_rear
-            diagnostics["mode"] = "rear_only"
-            diagnostics["n_rear"] = n_rear
-            diagnostics["y_mm"] = round(y_offset, 1)
-            if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
-                return y_offset, diagnostics
-            diagnostics["reason"] = f"後壁単独ずれが上限超過: {y_offset:+.1f}mm"
-            return None, diagnostics
-
-    # 4) 前壁のみ検出（後方開放時）：近距離(0〜2タイル前方・900mm以内)の明確な前壁を採用
-    if front is not None and front["distance_mm"] <= POST_TURN_CENTER_SINGLE_WALL_MAX_RANGE_MM:
-        d_front = front["distance_mm"]
-        n_front = int(round((d_front - half_inner) / est_pitch))
-        if (0 <= n_front <= 2
-                and front["points"] >= POST_TURN_CENTER_SINGLE_MIN_POINTS
-                and front["span_mm"] >= POST_TURN_CENTER_SINGLE_MIN_SPAN_MM
-                and front["std_mm"] <= POST_TURN_CENTER_SINGLE_MAX_STD_MM):
-            expected_front = half_inner + n_front * est_pitch
-            y_offset = expected_front - d_front
-            diagnostics["mode"] = "front_only"
-            diagnostics["n_front"] = n_front
-            diagnostics["y_mm"] = round(y_offset, 1)
-            if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
-                return y_offset, diagnostics
-            diagnostics["reason"] = f"前壁単独ずれが上限超過: {y_offset:+.1f}mm"
-            return None, diagnostics
-
-    # 5) 直前・直後が開けているが、左右の分岐・角に現在タイルの前後境界壁が見える場合
-    if side_rear is not None:
-        y_offset = side_rear["distance_mm"] - half_inner
-        diagnostics["mode"] = "surround_rear"
-        diagnostics["y_mm"] = round(y_offset, 1)
-        if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
-            return y_offset, diagnostics
-    if side_front is not None:
-        y_offset = half_inner - side_front["distance_mm"]
-        diagnostics["mode"] = "surround_front"
-        diagnostics["y_mm"] = round(y_offset, 1)
-        if abs(y_offset) <= POST_TURN_CENTER_MAX_ADJUST_MM:
-            return y_offset, diagnostics
-
-    diagnostics["reason"] = "補正に使える前後基準壁を周囲から検出できず"
+    diagnostics["reason"] = "無制限距離でも前後基準壁を周囲から検出できず"
     return None, diagnostics
 
 
@@ -5965,9 +6276,9 @@ def adopt_lidar_center_estimate(m: TileMap, offsets: dict[str, Optional[float]],
 def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedView,
                                     stopping: threading.Event, args: argparse.Namespace,
                                     initial_y: float, initial_info: dict) -> bool:
-    """移動完了時の前後LiDAR測定に応じて微調整し、常にタイル中心へ収める。
+    """無制限距離LiDARの前後ずれ測定に応じて低速テーパ微調整し、目標タイル中央へ収める。
 
-    y < 0（手前不足）なら低速前進、y > 0（行き過ぎ）なら低速後退で中心へ戻す。
+    y < 0（手前不足）なら低速前進、y > 0（行き過ぎ）なら低速後退で中央へ戻す。
     壁マップは変更せず、前後の安全停止距離(stop_command_cm)を厳守する。
     """
     stop_mm = args.stop_command_cm * 10.0
@@ -5989,33 +6300,52 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
                 print(f"[TILE CENTER FINE] 前壁近接のため前進微調整を中止 (front={front_clear}mm)")
                 return False
         else:
-            if raw_corridor_has_obstacle(check_scan, 180.0, ROBOT_RADIUS_MM + stop_mm):
+            rear_guard_mm = ROBOT_RADIUS_MM + min(stop_mm, 75.0)
+            if raw_corridor_has_obstacle(check_scan, 180.0, rear_guard_mm):
                 print("[TILE CENTER FINE] 後壁近接のため後退微調整を中止")
                 return False
         action_word = "前進" if direction_sign > 0 else "後退"
         view.set_next_action(f"中心微調整 {action_word} {move_mm / 10.0:.1f}cm ({move_mm:.0f}mm)")
         print(f"[TILE CENTER FINE] pass={attempt + 1}: ずれ={y_offset:+.1f}mm ({info.get('mode')}) "
-              f"-> {action_word}{move_mm:.1f}mmで中心へ補正")
+              f"-> {action_word}{move_mm:.1f}mmで中央へ補正")
         prev_left, prev_right = motors.encoder_pair()
         moved_mm = 0.0
+        ema_speed = 0.0
+        last_tick = time.monotonic()
         last_progress_mm = 0.0
-        last_progress_time = time.monotonic()
-        deadline = last_progress_time + TILE_CENTER_FINE_TIMEOUT_SECONDS
-        power = direction_sign * TILE_CENTER_FINE_POWER
+        last_progress_time = last_tick
+        deadline = last_tick + TILE_CENTER_FINE_TIMEOUT_SECONDS
         aborted_by_wall = False
         try:
-            motors.drive(power, power)
+            init_power = int(np.clip(
+                TILE_CENTER_FINE_MIN_POWER + (TILE_CENTER_FINE_POWER - TILE_CENTER_FINE_MIN_POWER) * min(1.0, move_mm / 65.0),
+                TILE_CENTER_FINE_MIN_POWER,
+                TILE_CENTER_FINE_POWER,
+            ))
+            motors.drive(direction_sign * init_power, direction_sign * init_power, force=True, scaled=False)
             while not stopping.is_set():
+                stopping.wait(TILE_CENTER_FINE_POLL_SECONDS)
+                if stopping.is_set():
+                    break
                 now = time.monotonic()
+                dt = max(0.005, now - last_tick)
+                last_tick = now
                 cur_left, cur_right = motors.encoder_pair()
-                moved_mm += encoder_travel_mm((prev_left, prev_right), (cur_left, cur_right))
+                step_mm = ((abs(signed_encoder_delta(cur_left, prev_left))
+                            + abs(signed_encoder_delta(cur_right, prev_right))) / 2.0
+                           * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS))
                 prev_left, prev_right = cur_left, cur_right
-                if moved_mm - last_progress_mm >= 2.0:
+                moved_mm += step_mm
+                inst_speed = step_mm / dt
+                ema_speed = inst_speed if ema_speed <= 0.0 else (0.55 * ema_speed + 0.45 * inst_speed)
+                if moved_mm - last_progress_mm >= 1.5:
                     last_progress_mm = moved_mm
                     last_progress_time = now
-                if moved_mm >= move_mm:
+                remaining_move = move_mm - moved_mm
+                fine_stop_lead = float(np.clip(ema_speed * 0.04, 2.0, 10.0)) if ema_speed > 20.0 else 2.0
+                if remaining_move <= fine_stop_lead:
                     break
-                if now >= deadline or (now - last_progress_time) >= 0.6:
+                if now >= deadline or (now - last_progress_time) >= 0.65:
                     print(f"[TILE CENTER FINE] 時間上限/停止検出のため終了 (moved={moved_mm:.1f}mm)")
                     break
                 live_scan = lidar.snapshot()
@@ -6027,39 +6357,47 @@ def fine_center_tile_longitudinally(motors: Motors, lidar: MS200, view: SharedVi
                         aborted_by_wall = True
                         break
                 else:
-                    if raw_corridor_has_obstacle(live_scan, 180.0, ROBOT_RADIUS_MM + stop_mm):
+                    if raw_corridor_has_obstacle(live_scan, 180.0, ROBOT_RADIUS_MM + min(stop_mm, 75.0)):
                         aborted_by_wall = True
                         break
-                # 画像生成を挟まず、短い間隔で停止距離を監視する。
-                stopping.wait(TILE_CENTER_FINE_POLL_SECONDS)
+                taper_ratio = min(1.0, max(0.0, remaining_move / 65.0))
+                cmd_power = int(np.clip(
+                    TILE_CENTER_FINE_MIN_POWER + (TILE_CENTER_FINE_POWER - TILE_CENTER_FINE_MIN_POWER) * taper_ratio,
+                    TILE_CENTER_FINE_MIN_POWER,
+                    TILE_CENTER_FINE_POWER,
+                ))
+                motors.drive(direction_sign * cmd_power, direction_sign * cmd_power, scaled=False)
         finally:
             motors.stop(force=True)
         if stopping.is_set():
             return False
-        stopping.wait(POINT_LIFETIME_SECONDS + CONTROL_INTERVAL_SECONDS)
+        # 停止後の車体振動と古い点群が完全に消えるのを待ってから無制限LiDARで再計測する。
+        stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.12))
         if stopping.is_set():
             return False
         after_scan = lidar.snapshot()
         check_lidar(lidar, after_scan)
-        coast_mm = encoder_travel_mm((prev_left, prev_right), motors.encoder_pair())
-        moved_mm += coast_mm
+        left, right = motors.encoder_pair()
+        coast = (abs(signed_encoder_delta(left, prev_left))
+                 + abs(signed_encoder_delta(right, prev_right))) / 2.0
+        moved_mm += coast * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
         encoder_y = y_offset + direction_sign * moved_mm
         new_y, new_info = estimate_post_turn_longitudinal_center(after_scan)
+        # 空転・初期姿勢差があっても新しい無制限LiDAR測定を優先採用（極端な異常値のみ除外）。
+        sanity_margin = max(45.0, 0.65 * moved_mm + 25.0)
         if (new_y is None or not math.isfinite(new_y)
-                or abs(new_y - encoder_y) > 2 * TILE_CENTER_FINE_TOLERANCE_MM):
+                or abs(new_y - encoder_y) > sanity_margin):
             new_y, new_info = encoder_y, {"mode": "center_correction_encoder"}
         if not adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": new_y}):
             return False
-        _log_active_event("TILE_CENTER_FINE_STEP", initial_y_mm=y_offset, moved_mm=moved_mm,
-                          coast_mm=coast_mm, remaining_y_mm=new_y, source=new_info.get("mode"))
         print(f"[TILE CENTER FINE] 補正後: {y_offset:+.1f}mm -> {new_y:+.1f}mm "
               f"(実移動={moved_mm:.1f}mm, mode={new_info.get('mode')})")
         if abs(new_y) <= TILE_CENTER_FINE_TOLERANCE_MM:
             return True
-        if aborted_by_wall or abs(new_y) >= abs(y_offset) - 3.0:
+        if aborted_by_wall or abs(new_y) >= abs(y_offset) - 2.0:
             return False
         y_offset, info = new_y, new_info
-    return False
+    return abs(y_offset) <= TILE_CENTER_FINE_TOLERANCE_MM
 
 
 def next_heading_lateral_offset_mm(m: TileMap, heading: int) -> float:
@@ -6093,7 +6431,6 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
         if stopping.is_set():
             return False
         angles = []
-        sampled_scans = []
         last_diagnostic = {}
         front_close = False
         for sample_index in range(2):
@@ -6103,50 +6440,39 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
             check_lidar(lidar, scan)
             if phase == "TURN":
                 view.update_turn_scan("after", scan)  # 表示用Hough。補正角は全距離の生点から求める。
-            # 回転時の接触を避けるため、極近接の正面障害物がある場合は補正しない。
+            # その場旋回で接触する極近接域（クリアランス55mm未満）のみ補正を回避。
+            # 通常の前壁100mm停止時は接触しないため、左右傾き補正を実行する。
+            spin_guard_mm = ROBOT_RADIUS_MM + min(55.0, max(35.0, args.stop_command_cm * 10.0 - 40.0))
             bearing = (scan.points[:,0] + 180.0) % 360.0 - 180.0
             close_front = (np.abs(bearing) <= 18.0) & (scan.points[:,1] > 0) & (
-                scan.points[:,1] <= ROBOT_RADIUS_MM + args.stop_command_cm * 10.0)
+                scan.points[:,1] <= spin_guard_mm)
             if np.count_nonzero(close_front) >= 3:
                 front_close = True
                 if not forward_pause:
-                    print(f"[{label}] 正面に近接障害物。安全のため平行補正を省略")
-                    view.set_turn_message(f"{label}: 正面近接のため追加補正なし")
+                    print(f"[{label}] 正面に極近接障害物(<{spin_guard_mm - ROBOT_RADIUS_MM:.0f}mm)。安全のため平行補正を省略")
+                    view.set_turn_message(f"{label}: 正面極近接のため追加補正なし")
                     return True
             angle, last_diagnostic = (forward_wall_angle(scan) if forward_pause
-                                      else measure_sidewall_parallel_unlimited(scan))
-            if angle is not None and math.isfinite(angle):
+                                      else measure_tilt_angle_unlimited(scan))
+            if angle is not None:
                 angles.append(angle)
-            if forward_pause:
-                sampled_scans.append(scan)
             if sample_index == 0:
-                stopping.wait(POINT_LIFETIME_SECONDS + 0.05 if forward_pause else 0.10)
-        side_confirmed = (len(angles) == 2
-                          and abs(angles[0] - angles[1]) <= FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG)
-        if (forward_pause and not front_close
-                and (not side_confirmed or abs(sum(angles) / 2.0) > tolerance_deg)
-                and sampled_scans[1].timestamp - sampled_scans[0].timestamp >= POINT_LIFETIME_SECONDS):
-            transverse = [transverse_wall_pair_angle(scan) for scan in sampled_scans]
-            if (all(value is not None and abs(value) <= tolerance_deg for value in transverse)
-                    and abs(transverse[0] - transverse[1]) <= FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG):
-                last_diagnostic = {"source": "FRONT_REAR_HOUGH_PAIR", "angles_deg": transverse}
-                angles = transverse
-                side_confirmed = True
-        if not side_confirmed:
+                stopping.wait(0.10)
+        if len(angles) < 2 or abs(angles[0] - angles[1]) > FORWARD_ALIGN_MEASUREMENT_SPREAD_DEG:
             print(f"[{label}] 有効な角度測定が不十分: {last_diagnostic}")
             if forward_pause and attempt < TILE_PARALLEL_RETRIES:
                 view.set_turn_message(f"{label}: 停止中に側壁を再測定 ({attempt + 1}/{TILE_PARALLEL_RETRIES})")
                 continue
-            view.set_turn_message(f"{label}: 側壁未確定、{'停止継続' if forward_pause else '補正省略'}")
+            view.set_turn_message(f"{label}: 傾き未確定、{'停止継続' if forward_pause else '補正省略'}")
             return not forward_pause
         measured = float(np.median(angles))
-        print(f"[{label}] 全距離LiDAR側壁偏差={measured:+.2f} deg, attempt={attempt+1}")
+        print(f"[{label}] 無制限LiDAR左右傾き={measured:+.2f} deg (mode={last_diagnostic.get('mode')}), attempt={attempt+1}")
         if abs(measured) <= tolerance_deg:
             with tile_map.lock:
                 tile_map.heading_status = f"{phase}_PARALLEL"
                 tile_map.heading_angle_deg = (tile_map.heading * 90 - measured) % 360.0
                 tile_map.heading_confirmation = {
-                    "source": "RAW_LIDAR_PARALLEL", "phase": phase,
+                    "source": "RAW_LIDAR_UNLIMITED_360_TILT", "phase": phase,
                     "residual_deg": measured, "tolerance_deg": tolerance_deg,
                     "diagnostics": last_diagnostic,
                 }
@@ -6154,7 +6480,7 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
             view.set_turn_message(f"{label}: 許容範囲内 {measured:+.1f}°、追加旋回なし")
             return True
         if abs(measured) > max_measured_deg:
-            print(f"[{label}] 側壁偏差が大きすぎるため誤検出の可能性。省略: {measured:+.1f}°")
+            print(f"[{label}] 傾き偏差が大きすぎるため誤検出の可能性。省略: {measured:+.1f}°")
             return not forward_pause
         if forward_pause and (front_close or attempt == TILE_PARALLEL_RETRIES):
             view.set_turn_message(f"{label}: {measured:+.1f}°、再開条件を満たせず停止")
@@ -6174,11 +6500,13 @@ def align_sidewalls_unlimited(motors: Motors, lidar: MS200, view: SharedView,
             tile_map.heading_angle_deg = (tile_map.heading * 90 - (measured + applied)) % 360.0
             tile_map.heading_status = f"{phase}_PARALLEL_CORRECTED"
             tile_map.heading_confirmation = {
-                "source": "RAW_LIDAR_UNLIMITED_SIDEWALL", "phase": phase, "before_deg": measured,
-                "applied_signed_left_deg":applied, "estimated_residual_deg":measured + applied,
+                "source": "RAW_LIDAR_UNLIMITED_360_TILT", "phase": phase, "before_deg": measured,
+                "applied_signed_left_deg": applied, "estimated_residual_deg": measured + applied,
             }
             tile_map.save()
         view.set_turn_message(f"{label}: {measured:+.1f}° -> 回転 {applied:+.1f}°")
+    # 補正旋回の直後に前後ずれを測るため、古い回転点群が完全に消えるまで整定待機する。
+    stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.12))
     return not stopping.is_set()
 
 
@@ -6441,7 +6769,7 @@ def retreat_from_black(motors: Motors, lidar: MS200, stopping: threading.Event,
                 break
             if time.monotonic() >= deadline:
                 break
-            motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER)
+            motors.drive(-BLACK_RETREAT_POWER, -BLACK_RETREAT_POWER, scaled=False)
             wait_seconds = max(0.0, min(CONTROL_INTERVAL_SECONDS, deadline - time.monotonic()))
             if stopping.wait(wait_seconds):
                 break
@@ -6731,7 +7059,7 @@ def approach_front_before_turn(motors: Motors, lidar: MS200, view: SharedView,
             correction = int(np.clip(args.steering_sign * (
                 KP_WALL_DISTANCE * distance_error + KP_WALL_ANGLE * angle_error),
                 -MAX_STEERING, MAX_STEERING))
-            motors.drive(*mix_motor_power(NEAR_WALL_POWER, correction))
+            motors.drive(*mix_motor_power(NEAR_WALL_POWER, correction), scaled=False)
             stopping.wait(CONTROL_INTERVAL_SECONDS)
         return None
     finally:
@@ -7688,6 +8016,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             )
 
         navigation_retryable = False
+        ema_speed_mm_s = 0.0
+        prev_lateral_error = 0.0
+        has_prev_lateral = False
 
         def next_step() -> bool:
             """停止位置で再観測して経路を決定。障害物なら別候補へ再探索。"""
@@ -7701,6 +8032,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             nonlocal center_retry_count, last_guidance, cached_guidance
             nonlocal pending_forward_angle, forward_align_cooldown_until
             nonlocal front_approach, black_check_since, last_blue_sample, distance_at_blue
+            nonlocal ema_speed_mm_s, prev_lateral_error, has_prev_lateral
             navigation_retryable = False
             if stopping.is_set():
                 return False
@@ -7948,25 +8280,18 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     print(f"[NAV STOP & REPLAN] 前方({front_dir})で停止/迂回 (front={clear}mm)。"
                           f"確認できた不一致のみ訂正 (attempt={attempt+1})")
                     continue
-                # 旋回後・直進前を問わず、出発前に周囲LiDARから進行方向の「前後ずれのみ」を測り
-                # （進行方向から見た左右ずれは無視）、前進目標距離(target_mm = 320 - 前後ずれ)を増減補正する。
+                # 1タイル前進では出発前のLiDAR推定で前進距離を短縮しない。
+                # 必ず1タイル分(RUN_DISTANCE_MM=320mm)または前壁停止閾値(10cm)まで前進し、
+                # 到着停止後に傾き補正・無制限LiDAR前後中央微調整を行う。
                 pre_move_adjusted_y: Optional[float] = None
                 pre_move_phase = "旋回後" if desired != previous_heading else "直進前"
                 pre_move_y, pre_move_center_info = estimate_post_turn_longitudinal_center(fresh)
-                if pre_move_y is not None:
-                    if adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": pre_move_y}, reset_lateral=True):
-                        pre_move_adjusted_y = pre_move_y
-                        adjusted_mm = distance_to_next_center(tile_map, current_target)
-                        print(f"[CENTER PRE-MOVE] {pre_move_phase}の前後LiDAR補正 "
-                              f"({pre_move_center_info.get('mode')}): "
-                              f"前後ずれ={pre_move_y:+.1f}mm（左右ずれ無視） -> 前進量={adjusted_mm:.1f}mm "
-                              f"(詳細={pre_move_center_info})")
-                else:
-                    # 旋回直後に前後基準壁が測れない場合は、旋回前の左右ずれを前進距離へ持ち込まない。
-                    fallback_y = 0.0 if desired != previous_heading else None
-                    adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": fallback_y}, reset_lateral=True)
-                    print(f"[CENTER PRE-MOVE] {pre_move_phase}の前後補正スキップ（左右ずれ無視）: {pre_move_center_info}")
+                adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": 0.0}, reset_lateral=True)
                 target_mm = distance_to_next_center(tile_map, current_target)
+                if target_mm < RUN_DISTANCE_MM:
+                    target_mm = RUN_DISTANCE_MM
+                print(f"[FORWARD FULL TILE] {pre_move_phase}: 1タイル前進目標={target_mm:.1f}mm "
+                      f"(参考LiDAR前後ずれ={pre_move_y}, 到着後に中央補正を実施)")
                 if 0.0 < target_mm < MAP_MIN_ADVANCE_MM:
                     # 位置推定で目的タイル中心の直前に来た場合に、<5cm判定で
                     # 無限待機するのを避ける。停止時5cm更新条件は維持。
@@ -8009,6 +8334,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 last_control = time.monotonic()
                 forward_progress_at, forward_progress_mm = last_control, 0.0
                 last_render = 0.0
+                ema_speed_mm_s = 0.0
+                prev_lateral_error = 0.0
+                has_prev_lateral = False
                 command = f"NAV {rule} S{segment_no} to {current_target}"
                 black_check_since = time.monotonic()
                 last_blue_sample = None
@@ -8034,8 +8362,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     pre_move_center_info=pre_move_center_info,
                     target_mm=round(float(target_mm), 1),
                 )
-                initial_power = forward_base_power(clear, args.stop_command_cm * 10.0, target_mm)
-                motors.drive(initial_power, initial_power)
+                motors.drive(BASE_POWER, BASE_POWER)
                 return True
             navigation_retryable = True
             command = "NAV: WAIT CLEAR ROUTE"
@@ -8141,11 +8468,20 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     raw_left, raw_right, raw_left_ahead, raw_right_ahead, now)
                 view.update(frame)
                 last_render = now
-            if now - last_control < CONTROL_INTERVAL_SECONDS:
-                stopping.wait(0.01)
+            active_target_mm = blue_center_mm if blue_at_entry is not None else target_mm
+            remaining_for_tick = active_target_mm - travelled
+            control_interval = (
+                CONTROL_INTERVAL_APPROACH_SECONDS
+                if (remaining_for_tick <= FORWARD_APPROACH_WINDOW_MM
+                    or (wall_clearance is not None and wall_clearance <= SLOWDOWN_CLEARANCE_MM + 40.0))
+                else CONTROL_INTERVAL_SECONDS
+            )
+            if now - last_control < control_interval:
+                stopping.wait(0.008)
                 continue
             if stopping.is_set():
                 break
+            dt_ctrl = float(np.clip(now - last_control, 0.008, 0.25))
             current_left, current_right = motors.encoder_pair()
             dl = abs(signed_encoder_delta(current_left, previous_left))
             dr = abs(signed_encoder_delta(current_right, previous_right))
@@ -8153,6 +8489,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             step_mm = ((dl + dr) / 2.0) * (math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
             travelled += step_mm
             total_travelled += step_mm
+            inst_speed_mm_s = step_mm / dt_ctrl
+            ema_speed_mm_s = inst_speed_mm_s if ema_speed_mm_s <= 0.0 else (0.60 * ema_speed_mm_s + 0.40 * inst_speed_mm_s)
             last_control = now
             if color_camera is not None:
                 blue_ratio, blue_age, blue_fresh = color_camera.blue_measurement(now)
@@ -8198,17 +8536,24 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                              travelled, target_mm, wall_clearance, args.stop_command_cm * 10.0))
             if at_front_wall or at_target:
                 tile_processing_started = time.monotonic()
+                pre_stop_speed = ema_speed_mm_s
                 motors.stop(force=True)
                 view.set_next_action("停止・周囲確認中")
                 observed_since = time.monotonic()
                 if stopping.is_set():
                     break
-                # 停止後の最終エンコーダ差分を含める。
+                stopping.wait(0.06)
+                if stopping.is_set():
+                    break
+                # 停止後の最終エンコーダ差分（空走距離）を計測して移動距離へ加算する。
                 final_left, final_right = motors.encoder_pair()
-                stop_coast_mm = encoder_travel_mm((previous_left, previous_right), (final_left, final_right))
+                stop_coast_mm = (abs(signed_encoder_delta(final_left, previous_left)) +
+                                 abs(signed_encoder_delta(final_right, previous_right))) / 2.0 * (
+                                     math.pi * WHEEL_DIAMETER_MM / ENCODER_COUNTS)
                 travelled += stop_coast_mm
                 total_travelled += stop_coast_mm
                 previous_left, previous_right = final_left, final_right
+                update_adaptive_stop_lead(pre_stop_speed, stop_coast_mm)
                 command = "STOP: FRONT WALL" if at_front_wall else "STOP: TILE CENTER"
                 if front_approach.limit_mm is not None and not at_front_wall:
                     command = "STOP: FRONT APPROACH END"
@@ -8230,13 +8575,6 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 if stopping.is_set():
                     break
                 wall_processing_done = time.monotonic()
-                # 停止指令直後にまだ回っていた分も、壁観測後に一度だけ加える。
-                settled_encoders = motors.encoder_pair()
-                settling_coast_mm = encoder_travel_mm((previous_left, previous_right), settled_encoders)
-                travelled += settling_coast_mm
-                total_travelled += settling_coast_mm
-                stop_coast_mm += settling_coast_mm
-                previous_left, previous_right = settled_encoders
                 # 停止時は非破壊マージ。5cm未満は座標と属性を変更しない。
                 # 経路はエンコーダ中心で、LiDAR位置補正は信頼性検査を通した場合だけ。
                 stop_scan = lidar.snapshot()
@@ -8248,10 +8586,21 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         break
                     continue
                 target_entered = current_target is not None and travelled >= blue_entry_mm
-                colors = (("blue",) if blue_at_entry is not None else
-                          color_camera.arrival_colors(
-                              observed_since, reached_target=target_entered, segment_started_at=black_check_since)
-                          if color_camera is not None else ())
+                observed_arrival = (
+                    color_camera.arrival_colors(
+                        observed_since, reached_target=target_entered, segment_started_at=black_check_since)
+                    if color_camera is not None else ()
+                )
+                silver_confirmed_at_stop = (
+                    color_camera is not None
+                    and ("silver" in observed_arrival
+                         or color_camera.silver_at_stop(observed_since, at_tile_center=target_entered))
+                )
+                if silver_confirmed_at_stop and "blue" not in observed_arrival:
+                    blue_at_entry = None
+                    colors = ("silver",)
+                else:
+                    colors = ("blue",) if blue_at_entry is not None else observed_arrival
                 if ("blue" in colors and target_entered and lidar_distance is not None
                         and abs(travelled - blue_center_mm) <= TILE_CENTER_FINE_TOLERANCE_MM
                         and abs(lidar_distance - blue_center_mm) > TILE_CENTER_FINE_TOLERANCE_MM):
@@ -8285,7 +8634,6 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     segment_no=segment_no,
                     stop_reason=command,
                     travelled_mm=round(float(travelled), 1),
-                    stop_coast_mm=round(stop_coast_mm, 2),
                     target_mm=round(float(target_mm), 1),
                     lidar_distance_mm=(round(float(lidar_distance), 1)
                                        if lidar_distance is not None else None),
@@ -8304,27 +8652,15 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         break
                     if stopping.is_set():
                         break
-                    alignment_done = time.monotonic()
-                    # 停止後の周囲LiDARから進行方向の前後ずれのみを検証（左右ずれは無視）。
-                    if stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.05)):
+                    # 傾き補正旋回の残像点群が残らないよう、静止整定を確認してから前後ずれを測る。
+                    stopping.wait(remaining_stop_settle(motors, POINT_LIFETIME_SECONDS + 0.10))
+                    if stopping.is_set():
                         break
+                    alignment_done = time.monotonic()
+                    # 停止後の無制限距離LiDARから目標タイル中央に対する前後ずれを検証。
                     center_scan = lidar.snapshot()
                     check_lidar(lidar, center_scan)
                     long_y, long_info = estimate_post_turn_longitudinal_center(center_scan)
-                    if long_y is not None and abs(long_y - tile_map.partial_mm) > 2 * TILE_CENTER_FINE_TOLERANCE_MM:
-                        if stopping.wait(POINT_LIFETIME_SECONDS + 0.05):
-                            break
-                        confirmation_scan = lidar.snapshot()
-                        check_lidar(lidar, confirmation_scan)
-                        confirmation_y, confirmation_info = estimate_post_turn_longitudinal_center(confirmation_scan)
-                        if (confirmation_scan.timestamp - center_scan.timestamp < POINT_LIFETIME_SECONDS
-                                or confirmation_y is None
-                                or abs(confirmation_y - long_y) > TILE_CENTER_FINE_TOLERANCE_MM):
-                            record_navigation("CENTER_LIDAR_DISAGREEMENT", first_y_mm=long_y,
-                                              second_y_mm=confirmation_y, odometry_y_mm=tile_map.partial_mm)
-                            long_y = None
-                        else:
-                            long_y, long_info = confirmation_y, confirmation_info
                     if long_y is not None and not adopt_lidar_center_estimate(
                             tile_map, {"x_mm": None, "y_mm": long_y}):
                         long_y = None
@@ -8342,6 +8678,10 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             motors, lidar, view, stopping, args, long_y, long_info)
                         if stopping.is_set():
                             break
+                        if abs(long_y) >= 35.0:
+                            # 大きく前後微調整した直後は、微小な左右傾きが再発生していないか確認する。
+                            if not align_tile_end_unlimited(motors, lidar, view, stopping, args):
+                                break
                         if not fine_centered:
                             record_navigation("TILE_CENTER_UNCONFIRMED", initial_y_mm=long_y,
                                               remaining_y_mm=tile_map.partial_mm)
@@ -8459,9 +8799,12 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             black_check_since = last_control
                             last_blue_sample = None
                             distance_at_blue = 0.0
+                            ema_speed_mm_s = 0.0
+                            prev_lateral_error = 0.0
+                            has_prev_lateral = False
                             view.set_next_action(f"中心補完 前進 {target_mm / 10.0:.1f}cm ({target_mm:.0f}mm)")
                             print(f"[CENTER RETRY] 同じ目標{current_target}まで残り{remaining:.1f}mmを補完")
-                            motors.drive(NEAR_WALL_POWER, NEAR_WALL_POWER)
+                            motors.drive(NEAR_WALL_POWER, NEAR_WALL_POWER, scaled=False)
                             continue
                 travelled = 0.0
                 if stopping.is_set():
@@ -8523,11 +8866,10 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     if not align_sidewalls_unlimited(motors, lidar, view, stopping, args, phase="FORWARD"):
                         command = "STOP: FORWARD ALIGN UNCONFIRMED"
                         view.set_next_action("姿勢補正を確認できないため停止")
-                        run_logger.log("FORWARD_ALIGN_ERROR", scan=lidar.snapshot(), include_all_tiles=True, view=view,
-                                       segment_no=segment_no, travelled_mm=travelled, current_target=current_target,
-                                       trigger_angle_deg=wall_angle)
+                        run_logger.log("FORWARD_ALIGN_ERROR", scan=lidar.snapshot(), include_all_tiles=True, view=view)
                         record_navigation("FORWARD_ALIGN_ERROR", trigger_angle_deg=wall_angle)
-                        hold_for_manual_retry("姿勢補正を確認できないため停止")
+                        navigation_retryable = False
+                        wait_for_route()
                         break
                     # 旋回で増えたエンコーダー値を前進量に含めない。
                     previous_left, previous_right = motors.encoder_pair()
@@ -8538,9 +8880,6 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     last_control = time.monotonic()
                     forward_progress_at, forward_progress_mm = last_control, travelled
                     command = f"FORWARD ALIGN: RESUME S{segment_no}"
-                    run_logger.log("FORWARD_ALIGN_RESUME", view=view, segment_no=segment_no,
-                                   travelled_mm=travelled, heading_confirmation=tile_map.heading_confirmation)
-                    record_navigation("FORWARD_ALIGN_RESUME", heading_confirmation=tile_map.heading_confirmation)
                     remaining_mm = max(0.0, target_mm - travelled)
                     view.set_next_action(
                         f"前進 残{remaining_mm / 10.0:.1f}cm ({remaining_mm:.0f}mm / 目標{target_mm:.0f}mm)"
@@ -8549,27 +8888,42 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 cached_guidance = running_wall_guidance(
                     scan, left_clearance, right_clearance, left_ahead, right_ahead, wall_fit=wall_fit)
                 last_guidance = now
-            distance_error, angle_error, guidance = cached_guidance
-            active_target_mm = blue_center_mm if blue_at_entry is not None else target_mm
-            remaining_mm = active_target_mm - travelled
-            base = forward_base_power(wall_clearance, args.stop_command_cm * 10.0, remaining_mm)
-            if center_retry_count:
-                base = min(base, NEAR_WALL_POWER)
-            if (abs(distance_error) >= ALIGN_DISTANCE_THRESHOLD_MM or
-                    abs(angle_error) >= ALIGN_ANGLE_THRESHOLD_DEG):
-                base = min(base, ALIGN_BASE_POWER)
-            steering_limit = MAX_STEERING
-            if remaining_mm <= TILE_CENTER_CRAWL_MM:
-                # 最低出力への丸めで両輪が加速しない範囲に操舵差を収める。
-                steering_limit = min(steering_limit, base - MIN_POWER)
+            if any(d is not None and d <= RUN_DISTANCE_MM for d in (left_clearance, right_clearance)):
+                distance_error, angle_error, guidance = wall_following_errors(
+                    left_clearance, right_clearance, left_ahead, right_ahead)
+            else:
+                distance_error, angle_error, guidance = cached_guidance
+            if has_prev_lateral and guidance != "OPEN" and not guidance.startswith("ANGLE ONLY"):
+                d_lateral = float(np.clip((distance_error - prev_lateral_error) / dt_ctrl, -180.0, 180.0))
+            else:
+                d_lateral = 0.0
+            prev_lateral_error = distance_error
+            has_prev_lateral = guidance != "OPEN" and not guidance.startswith("ANGLE ONLY")
+            aligning = (abs(distance_error) >= ALIGN_DISTANCE_THRESHOLD_MM
+                        or abs(angle_error) >= ALIGN_ANGLE_THRESHOLD_DEG)
+            remaining_mm = max(0.0, active_target_mm - travelled)
+            base, use_scaled = forward_base_power(
+                remaining_mm,
+                wall_clearance,
+                args.stop_command_cm * 10.0,
+                cruise_power=BASE_POWER,
+                center_retry=bool(center_retry_count),
+                aligning=aligning,
+            )
+            eff_power = base * FORWARD_POWER_SCALE if use_scaled else base
+            steer_limit = adaptive_steering_limit(eff_power)
             correction = int(np.clip(args.steering_sign *
                                      (KP_WALL_DISTANCE * distance_error +
+                                      KD_WALL_DISTANCE * d_lateral +
                                       KP_WALL_ANGLE * angle_error),
-                                     -steering_limit, steering_limit))
-            left, right = mix_motor_power(base, correction)
-            motors.drive(left, right)
+                                     -steer_limit, steer_limit))
+            mix_min = FORWARD_CRAWL_POWER if not use_scaled else MIN_POWER
+            mix_max = max(MAX_POWER, int(round(eff_power + steer_limit))) if not use_scaled else MAX_POWER
+            left, right = mix_motor_power(base, correction, min_power=mix_min, max_power=mix_max)
+            motors.drive(left, right, scaled=use_scaled)
+            disp_scale = FORWARD_POWER_SCALE if use_scaled else 1
             command = (f"{guidance} NAV S{segment_no} "
-                       f"L={left * FORWARD_POWER_SCALE} R={right * FORWARD_POWER_SCALE}")
+                       f"L={int(round(left * disp_scale))} R={int(round(right * disp_scale))}")
             stopping.wait(0.015)
     except Exception as exc:
         run_logger.log("UNHANDLED_EXCEPTION", include_all_tiles=True, view=view,
@@ -8671,7 +9025,7 @@ def parse_args() -> argparse.Namespace:
         "--turn-power",
         type=int,
         default=TURN_POWER,
-        help=f"旋回出力。前進の既定{BASE_POWER * FORWARD_POWER_SCALE}より小さい値にする（既定{TURN_POWER}）",
+        help=f"旋回出力。前進の既定{BASE_POWER * FORWARD_POWER_SCALE}より小さい値にする（既定700）",
     )
     parser.add_argument(
         "--turn-90-counts",

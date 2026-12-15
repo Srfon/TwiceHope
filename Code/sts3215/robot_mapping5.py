@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Optional
 
 import cv2
@@ -106,13 +106,16 @@ POINT_LIFETIME_SECONDS = 0.35
 RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.8"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-15.1"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
 ENABLE_BROWSER_DISPLAY = True   # TrueでWebブラウザ表示（http://<PiのIP>:8000/）を有効化
 FORWARD_POWER_SCALE = 1  # 低速接近・中央補正・後退も個別の指定出力で駆動
-DEFAULT_COLOR_CAMERA = "/dev/video2"  # Piで確認したHD USB Cameraの映像入力
+USB_CAMERA_PORT_PREFIX = "/dev/v4l/by-path/platform-xhci-hcd."
+DEFAULT_COLOR_CAMERA = USB_CAMERA_PORT_PREFIX + "0-usb-0:2:1.0-video-index0"
+DEFAULT_LEFT_LETTER_CAMERA = USB_CAMERA_PORT_PREFIX + "1-usb-0:1:1.0-video-index0"
+DEFAULT_RIGHT_LETTER_CAMERA = USB_CAMERA_PORT_PREFIX + "1-usb-0:2:1.0-video-index0"
 MAP_WALL_DEPTH_TOLERANCE_MM = 55.0
 MAP_WALL_MAX_POINT_GAP_MM = 38.0
 MAP_OPEN_CENTER_HALF_WIDTH_MM = 60.0
@@ -2705,6 +2708,8 @@ def _candidate_camera_sources(preferred: str) -> list[str]:
             candidates.append(item)
 
     _add(str(preferred))
+    if preferred.startswith(("/dev/v4l/by-path/", "/dev/v4l/by-id/")):
+        return candidates
     # /dev/v4l/by-id や /dev/v4l/by-path の video-index0 はUSBカメラの実映像ノード
     for v4l_dir in (Path("/dev/v4l/by-id"), Path("/dev/v4l/by-path")):
         try:
@@ -3605,6 +3610,165 @@ class ColorCamera:
                 self.stopping.wait(2.0)
 
 
+
+# 48×48 silhouettes packed one bit per pixel. Source frames: 221742, 221759, 221823.
+WALL_SYMBOL_MASKS = {
+    "Ψ": (
+        "000000000003000003e0003ffc0003e0003f7e0003e0003f7e0003f0003f7e0003f0003f7e0003f0003f7e0003f0003f"
+        "7e0003f0003f7e0003f0001f3e0003f0001f3f0003f0001f3f0001f0001f3f0001f0001f3f0001f0001f3f0001f0001f"
+        "3f0001f0001f1f0001f0001f1f8001f8001f1f8001f8001f1f8001f8001f1f8001f8003f0fc001f8003f0fc001f8003f"
+        "0fc001f8003f07e001f8007e07f000f8007e03f000f800fc01f800f801fc01fe00f807f800ff80fc1ff0007fffffffe0"
+        "003fffffffc0000fffffff000003fffffc0000003ffc0000000000fc0000000000fc0000000000fc00000000007c0000"
+        "0000007c00000000007c00000000007c00000000007c00000000007c00000000007c00000000007e00000000007e0000"
+    ),
+    "Φ": (
+        "000003c00000000007e00000000007e00000000007e00000000007e00000000007e00000000007e00000000007e00000"
+        "000007e000000003ffffe000003ffffffc0000ffffffff8003ffffffffc007ff0ff0ffe00ff807e01ff01fe007e007f8"
+        "1fc007e003fc3f8007e001fc3f0007e000fe7f0007e0007e7f0007e0007f7e0007e0007f7e0007e0003f7e0007e0003f"
+        "fe0007e0003ffe0007e0003f7e0007f0003f7e0007f0003f7e0007f0003f7e0007f0003f7f0003f0003f3f0003f0007f"
+        "3f0003f0007f3f8003f0007e1fc003f000fe1fc003f001fc0fe003f003fc07f803f007f803ff07f07ff001ffffffffe0"
+        "007fffffff80001ffffffe000003fffff000000003f00000000003f00000000003f00000000003f00000000003f00000"
+    ),
+    "Ω": (
+        "000007fc000000007fffc0000003fffffc00001fffffff00003fffffffc000ffffffffe001ffe001fff003ff00003ff0"
+        "03fe00000ff807f8000007fc0ff0000003fc1fe0000001fe1fc0000000fe3fc0000000ff3f80000000ff3f800000007f"
+        "7f800000007f7f000000007f7f000000007f7f000000007f7f000000007f7f000000007f7f000000007f7f000000007f"
+        "7f000000007f7f000000007f7f000000007f7f00000000fe3f00000000fe3f80000000fc3f80000001fc1fc0000003fc"
+        "1fc0000003f80fe0000007f00ff000000fe007f000001fe003fc00003fc001fc00007f8000ff0000ff00007f8003fc00"
+        "003fe00ff800000ff81fe0000007f81fc01c0003f81ffffe7ffff81ffffefffff81ffffe7ffff81ffffe7ffff81ffe00"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class WallSymbolDetection:
+    symbol: str
+    score: float
+    bbox: tuple[int, int, int, int]
+
+
+@lru_cache(maxsize=1)
+def wall_symbol_templates() -> dict[str, np.ndarray]:
+    templates = {}
+    for symbol, encoded in WALL_SYMBOL_MASKS.items():
+        bits = np.unpackbits(np.frombuffer(bytes.fromhex(encoded), dtype=np.uint8))
+        patch = np.pad(bits.reshape((48, 48)), 8)
+        variants = []
+        for angle in (-10, -5, 0, 5, 10):
+            rotation = cv2.getRotationMatrix2D((31.5, 31.5), angle, 1.0)
+            tilted = cv2.warpAffine(patch, rotation, (64, 64), flags=cv2.INTER_NEAREST)
+            x, y, w, h = cv2.boundingRect(tilted)
+            variants.append(cv2.resize(tilted[y:y+h, x:x+w], (48, 48),
+                                       interpolation=cv2.INTER_NEAREST).astype(bool))
+        templates[symbol] = np.stack(variants)
+    return templates
+
+
+def wall_symbol_candidates(image):
+    """黒い文字の外接矩形と、縦横を正規化した二値画像を取り出す。"""
+    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    h, w = gray.shape
+    otsu, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    for level in (max(35, min(130, int(otsu))), max(30, min(100, int(otsu) - 18))):
+        mask = cv2.compare(gray, level, cv2.CMP_LE)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        for idx in range(1, count):
+            x, y, width, height, area = map(int, stats[idx])
+            if (x < 1 or y < 1 or x + width >= w or y + height >= h
+                    or min(width, height) < max(15, min(h, w) // 16)
+                    or not 0.65 <= width / height <= 1.75
+                    or not 0.15 <= area / (width * height) <= 0.66):
+                continue
+            comp = labels[y:y+height, x:x+width] == idx
+            crop = gray[y:y+height, x:x+width]
+            if np.median(crop[~comp]) - np.median(crop[comp]) < 38:
+                continue
+            patch = cv2.resize(comp.astype(np.uint8), (48, 48), interpolation=cv2.INTER_NEAREST)
+            yield (x, y, width, height), patch.astype(bool)
+
+
+
+def detect_wall_symbol(frame: Optional[np.ndarray]) -> Optional[WallSymbolDetection]:
+    """単一のBGR画像からΩ・Φ・Ψの候補を返す。文字が不明ならNone。"""
+    if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.ndim != 3
+            or frame.shape[2] != 3 or min(frame.shape[:2]) < 24):
+        return None
+    templates = wall_symbol_templates()
+    best = None
+    for bbox, patch in wall_symbol_candidates(frame):
+        matches = []
+        for symbol, variants in templates.items():
+            overlap = np.count_nonzero(variants & patch, axis=(1, 2))
+            union = np.count_nonzero(variants | patch, axis=(1, 2))
+            matches.append((float(np.max(overlap / union)), symbol))
+        matches.sort(reverse=True)
+        (score, symbol), (runner_up, _) = matches[:2]
+        if score >= 0.65 and score - runner_up >= 0.16 and (best is None or score > best.score):
+            best = WallSymbolDetection(symbol, score, bbox)
+    return best
+
+
+
+class WallSymbolCamera:
+    """側面カメラの文字認識を走行制御から独立したスレッドで行う。"""
+
+    def __init__(self, source: str):
+        self.source = source
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._capture, name=f"wall-symbol:{source}", daemon=True)
+        self.message = "接続待ち"
+        self.last_seen = 0.0
+        self.detection: Optional[WallSymbolDetection] = None
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            detection = self.detection if time.monotonic() - self.last_seen <= 0.8 else None
+            return {
+                "state": self.message,
+                "symbol": detection.symbol if detection else None,
+                "score": round(detection.score, 3) if detection else None,
+                "bbox": detection.bbox if detection else None,
+            }
+
+    def _capture(self) -> None:
+        while not self.stopping.is_set():
+            cap = None
+            try:
+                # 側面用に指定されたポートだけを開く。下部カメラへのフォールバックは禁止。
+                if self.source.startswith("/dev/") and not Path(self.source).exists():
+                    raise OSError("camera device is unavailable")
+                cap = _try_open_single_camera(self.source, 320, 240, 10)
+                if cap is None:
+                    raise OSError("camera is busy or unavailable")
+                previous = None
+                next_detection = 0.0
+                while not self.stopping.is_set():
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        raise OSError("camera frame unavailable")
+                    now = time.monotonic()
+                    if now < next_detection:
+                        continue
+                    next_detection = now + 0.10
+                    detection = detect_wall_symbol(frame)
+                    symbol = detection.symbol if detection else None
+                    with self.lock:
+                        self.message = "認識中"
+                        if symbol is not None and symbol == previous:
+                            self.detection, self.last_seen = detection, now
+                    previous = symbol
+            except (OSError, RuntimeError, TypeError, ValueError, cv2.error) as exc:
+                with self.lock:
+                    self.message = "映像待ち"
+                    self.detection = None
+                print(f"[WALL SYMBOL] {self.source}: {exc}", flush=True)
+            finally:
+                if cap is not None:
+                    cap.release()
+            self.stopping.wait(2.0)
+
+
 class SharedView:
     def __init__(self, image_output_enabled: bool = True,
                  battery_capacity_ah: float = DEFAULT_MOTOR_BATTERY_AH):
@@ -4137,7 +4301,8 @@ def start_web(view: SharedView, port: int, color_camera: Optional[ColorCamera] =
               blue_tracker: Optional[BlueTileTracker] = None,
               red_tracker: Optional[RedForwardExtension] = None,
               wall_log: Optional[WallObservationLog] = None,
-              run_logger=None) -> uvicorn.Server:
+              run_logger=None,
+              letter_cameras: Optional[dict[str, WallSymbolCamera]] = None) -> uvicorn.Server:
     app = FastAPI()
     map_json_key = None
     map_json = None
@@ -4220,7 +4385,8 @@ img{display:block;width:100%;height:auto;object-fit:contain;margin:0 auto}
 <div class='panel-info map-info'><p id='pose'></p></div></section>
 <section><header><h2>USBカメラ</h2><button type='button' data-save='camera' disabled>カメラ映像を保存</button></header>
 <div class='camera-view'><img id='color-image' alt='USBカメラの色検出映像' hidden></div>
-<div class='panel-info'><p id='color-state'>カメラ映像を待機中</p></div></section>
+<div class='panel-info'><p id='color-state'>カメラ映像を待機中</p>
+<p id='letter-state' aria-live='polite'>壁文字のカメラを待機中</p></div></section>
 </aside>
 </div>
 </div>
@@ -4230,6 +4396,23 @@ img{display:block;width:100%;height:auto;object-fit:contain;margin:0 auto}
 <figure><figcaption>旋回後の想定</figcaption><div class='turn-frame'><img id='turn-expected' alt='旋回後の想定' hidden></div></figure>
 <figure><figcaption>旋回後の実測</figcaption><div class='turn-frame'><img id='turn-after' alt='旋回後の実測' hidden></div></figure></div></section></main>
 <script>
+async function updateWallLetters(){
+ const label=document.getElementById('letter-state');
+ try{
+  const response=await fetch('/letters/state',{cache:'no-store'});
+  if(!response.ok)throw new Error(response.status);
+  const state=await response.json();
+  const labels={left:'左',right:'右'};
+  const text=Object.entries(state).map(([side,cam])=>labels[side]+' '+(cam.symbol||cam.state));
+  const value=text.length?'壁文字  '+text.join(' / '):'壁文字カメラは無効';
+  if(label.textContent!==value)label.textContent=value;
+ }catch(error){
+  label.textContent='壁文字の接続を確認中';
+ }finally{
+  setTimeout(updateWallLetters,500);
+ }
+}
+updateWallLetters();
 const saveCamera=document.querySelector('[data-save=camera]');
 const saveTurn=document.querySelector('[data-save=turn]');
 const chooseSaveFolder=document.getElementById('choose-save-folder');
@@ -4483,6 +4666,12 @@ async function drawMap(){
         if payload is not None and red_tracker is not None:
             payload["red"] = red_tracker.snapshot()
         return Response(content=json.dumps(payload),
+                        media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.get("/letters/state")
+    async def letter_state():
+        payload = {side: camera.snapshot() for side, camera in (letter_cameras or {}).items()}
+        return Response(content=json.dumps(payload, ensure_ascii=False),
                         media_type="application/json", headers={"Cache-Control": "no-store"})
 
     @app.get("/blue/state")
@@ -6958,6 +7147,7 @@ def run(args: argparse.Namespace) -> None:
     # プロセス・モーターの二重起動を防止。リスタート時も同じロックを維持。
     instance_lock = _acquire_robot_instance_lock()
     color_camera = None
+    letter_cameras = {}
     try:
         buttons = EmergencyRestartButtons()
         try:
@@ -6966,6 +7156,22 @@ def run(args: argparse.Namespace) -> None:
                                            red_threshold=args.red_coverage_threshold,
                                            blue_threshold=args.blue_coverage_threshold)
                 color_camera.thread.start()
+            if not getattr(args, "no_letter_cameras", False):
+                # 同一デバイスを複数の用途で開かない。
+                sources = set()
+                if color_camera is not None:
+                    floor_source = color_camera.source
+                    sources.add(Path(f"/dev/video{floor_source}" if floor_source.isdecimal() else floor_source).resolve())
+                for side in ("left", "right"):
+                    source = getattr(args, f"{side}_letter_camera", None)
+                    if source is None:
+                        continue
+                    path = Path(f"/dev/video{source}" if source.isdecimal() else source).resolve()
+                    if path not in sources:
+                        camera = WallSymbolCamera(source)
+                        letter_cameras[side] = camera
+                        sources.add(path)
+                        camera.thread.start()
             wall_log = WallObservationLog(args.angle_offset) if not args.no_log else None
             restarting = False
             while True:
@@ -6977,7 +7183,8 @@ def run(args: argparse.Namespace) -> None:
                 BLUE_DISPLAY_ACTIVE.clear()
                 try:
                     _run_unlocked(args, buttons, stopping, restart_standby=restarting,
-                                  color_camera=color_camera, wall_log=wall_log)
+                                  color_camera=color_camera, wall_log=wall_log,
+                                  letter_cameras=letter_cameras)
                 except Exception as exc:
                     if not buttons.reset_requested.is_set():
                         raise
@@ -6994,10 +7201,14 @@ def run(args: argparse.Namespace) -> None:
         finally:
             buttons.close()
     finally:
+        cameras = list(letter_cameras.values())
         if color_camera is not None:
-            color_camera.stopping.set()
-            if color_camera.thread.ident is not None:
-                color_camera.thread.join(timeout=2.0)
+            cameras.append(color_camera)
+        for camera in cameras:
+            camera.stopping.set()
+        for camera in cameras:
+            if camera.thread.ident is not None:
+                camera.thread.join(timeout=2.0)
         instance_lock.close()
 
 
@@ -7225,7 +7436,8 @@ def backup_previous_map(path: Path) -> Optional[Path]:
 def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                   stopping: threading.Event, restart_standby: bool = False,
                   color_camera: Optional[ColorCamera] = None,
-                  wall_log: Optional[WallObservationLog] = None) -> None:
+                  wall_log: Optional[WallObservationLog] = None,
+                  letter_cameras: Optional[dict[str, WallSymbolCamera]] = None) -> None:
     """停止を起点とした最短frontier探索。再起動時のマップは保持。"""
     global tile_map, _ACTIVE_RUN_LOGGER
     checkpoint_restored = False
@@ -7304,7 +7516,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
     try:
         if args.browser_display:
             server = start_web(view, args.web_port, color_camera, blue_tracker, red_tracker,
-                               wall_log=wall_log, run_logger=run_logger)
+                               wall_log=wall_log, run_logger=run_logger, letter_cameras=letter_cameras)
         if args.lcd_mode != "off":
             lcd_thread = threading.Thread(
                 target=lcd_mirror_loop,
@@ -8419,6 +8631,11 @@ def parse_args() -> argparse.Namespace:
                               help=f"赤・青・黒・銀を検出するUSBカメラ（既定 {DEFAULT_COLOR_CAMERA}）")
     camera_group.add_argument("--no-color-camera", dest="color_camera", action="store_const", const=None,
                               help="カメラの映像取得と色検出を無効にする")
+    parser.add_argument("--left-letter-camera", default=DEFAULT_LEFT_LETTER_CAMERA, metavar="DEVICE",
+                        help="壁文字を読む左側USBカメラ")
+    parser.add_argument("--right-letter-camera", default=DEFAULT_RIGHT_LETTER_CAMERA, metavar="DEVICE",
+                        help="壁文字を読む右側USBカメラ")
+    parser.add_argument("--no-letter-cameras", action="store_true", help="側面カメラの壁文字認識を無効にする")
     parser.add_argument("--color-roi", type=float, nargs=4, default=(0, 0, 1, 1),
                         metavar=("X1", "Y1", "X2", "Y2"), help="色検出範囲を画像内の0〜1で指定")
     parser.add_argument("--blue-coverage-threshold", type=float, default=BLUE_COVERAGE_THRESHOLD,
@@ -8510,6 +8727,9 @@ def parse_args() -> argparse.Namespace:
     if (args.color_camera is not None and not args.color_camera.startswith("/dev/")
             and not args.color_camera.isdecimal()):
         parser.error("--color-camera は /dev/ で始まるデバイス名またはカメラ番号にしてください")
+    for device in (args.left_letter_camera, args.right_letter_camera):
+        if not device.startswith("/dev/") and not device.isdecimal():
+            parser.error("壁文字カメラには /dev/ のデバイス名またはカメラ番号を指定してください")
     x1, y1, x2, y2 = args.color_roi
     if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
         parser.error("--color-roi は 0 ≤ X1 < X2 ≤ 1、0 ≤ Y1 < Y2 ≤ 1 にしてください")

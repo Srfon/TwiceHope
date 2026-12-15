@@ -107,7 +107,7 @@ RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 CONTROL_INTERVAL_APPROACH_SECONDS = 0.02  # 目標タイル中央の手前180mmは20ms周期で高精度監視
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4-UNLIMITED-CENTERING + WALL-SYMBOLS"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4-UNLIMITED-CENTERING + WALL-SYMBOLS-LCD"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -3738,27 +3738,53 @@ WALL_SYMBOL_MASKS = {
 }
 
 
+# Ψの左右端が透視変形した例（221735）。
+WALL_SYMBOL_PSI_PERSPECTIVE = (
+    "000000000003000003e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0007f"
+    "fc0007e0007ffc0007e0007ffc0007e0007ffc0007e0007efe0007e0007efc0007e0007efc0007e0007efe0007e0007e"
+    "fe0007e0007efe0007e0007efe0007e0007e7e0007e000fe7e0007e000fc7e0007e000fc7e0007e000fc7e0007e001fc"
+    "3f0007c001f83f0007c003f83f800fc003f01f800fc007f01fe00fc01fe00ff00fc03fc007fc0fe1ff8007ffffffff00"
+    "03fffffffe0000fffffff800003fffffe0000007fffe000000000fc0000000000fc0000000000fc0000000000fc00000"
+    "00000f80000000000f80000000000f80000000001f80000000001f80000000001f80000000001f80000000001f800000"
+)
+
+
 @dataclass(frozen=True)
 class WallSymbolDetection:
     symbol: str
     score: float
     bbox: tuple[int, int, int, int]
+    angle_deg: int
 
 
 @lru_cache(maxsize=1)
-def wall_symbol_templates() -> dict[str, np.ndarray]:
+def wall_symbol_templates():
+    """写真の縦横比を戻してから全周の回転テンプレートを作る。"""
     templates = {}
+    aspect_ratios = {"Ψ": 1.38, "Φ": 1.23, "Ω": 1.18}
+    angles = np.arange(-180, 180, 5)
     for symbol, encoded in WALL_SYMBOL_MASKS.items():
-        bits = np.unpackbits(np.frombuffer(bytes.fromhex(encoded), dtype=np.uint8))
-        patch = np.pad(bits.reshape((48, 48)), 8)
+        examples = [(encoded, aspect_ratios[symbol])]
+        if symbol == "Ψ":
+            examples.append((WALL_SYMBOL_PSI_PERSPECTIVE, 1.33))
         variants = []
-        for angle in (-10, -5, 0, 5, 10):
-            rotation = cv2.getRotationMatrix2D((31.5, 31.5), angle, 1.0)
-            tilted = cv2.warpAffine(patch, rotation, (64, 64), flags=cv2.INTER_NEAREST)
-            x, y, w, h = cv2.boundingRect(tilted)
-            variants.append(cv2.resize(tilted[y:y+h, x:x+w], (48, 48),
-                                       interpolation=cv2.INTER_NEAREST).astype(bool))
-        templates[symbol] = np.stack(variants)
+        ratios = []
+        for encoded_example, aspect_ratio in examples:
+            bits = np.unpackbits(np.frombuffer(bytes.fromhex(encoded_example), dtype=np.uint8))
+            width = round(48 * aspect_ratio)
+            silhouette = cv2.resize(bits.reshape(48, 48), (width, 48), interpolation=cv2.INTER_NEAREST)
+            patch = np.zeros((100, 100), dtype=np.uint8)
+            left = (100 - width) // 2
+            patch[26:74, left:left + width] = silhouette
+            for angle in angles:
+                rotation = cv2.getRotationMatrix2D((49.5, 49.5), int(angle), 1.0)
+                tilted = cv2.warpAffine(patch, rotation, (100, 100), flags=cv2.INTER_NEAREST)
+                x, y, w, h = cv2.boundingRect(tilted)
+                ratios.append(w / h)
+                variants.append(cv2.resize(tilted[y:y+h, x:x+w], (48, 48),
+                                           interpolation=cv2.INTER_NEAREST).astype(bool))
+        masks = np.stack(variants)
+        templates[symbol] = (np.tile(angles, len(examples)), np.log(ratios), masks, np.count_nonzero(masks, axis=(1, 2)))
     return templates
 
 
@@ -3774,7 +3800,7 @@ def wall_symbol_candidates(image):
             x, y, width, height, area = map(int, stats[idx])
             if (x < 1 or y < 1 or x + width >= w or y + height >= h
                     or min(width, height) < max(15, min(h, w) // 16)
-                    or not 0.65 <= width / height <= 1.75
+                    or not 0.54 <= width / height <= 1.85
                     or not 0.15 <= area / (width * height) <= 0.66):
                 continue
             comp = labels[y:y+height, x:x+width] == idx
@@ -3795,14 +3821,18 @@ def detect_wall_symbol(frame: Optional[np.ndarray]) -> Optional[WallSymbolDetect
     best = None
     for bbox, patch in wall_symbol_candidates(frame):
         matches = []
-        for symbol, variants in templates.items():
+        aspect = np.log(bbox[2] / bbox[3])
+        patch_area = np.count_nonzero(patch)
+        for symbol, (angles, ratios, variants, areas) in templates.items():
             overlap = np.count_nonzero(variants & patch, axis=(1, 2))
-            union = np.count_nonzero(variants | patch, axis=(1, 2))
-            matches.append((float(np.max(overlap / union)), symbol))
+            iou = overlap / (areas + patch_area - overlap)
+            scores = iou - 0.25 * np.abs(aspect - ratios)
+            index = int(np.argmax(scores))
+            matches.append((float(scores[index]), symbol, int(angles[index])))
         matches.sort(reverse=True)
-        (score, symbol), (runner_up, _) = matches[:2]
-        if score >= 0.65 and score - runner_up >= 0.16 and (best is None or score > best.score):
-            best = WallSymbolDetection(symbol, score, bbox)
+        (score, symbol, angle), (runner_up, _, _) = matches[:2]
+        if score >= 0.64 and score - runner_up >= 0.11 and (best is None or score > best.score):
+            best = WallSymbolDetection(symbol, score, bbox, angle)
     return best
 
 
@@ -3818,6 +3848,15 @@ class WallSymbolCamera:
         self.message = "接続待ち"
         self.last_seen = 0.0
         self.detection: Optional[WallSymbolDetection] = None
+        self.pending: dict[str, tuple[float, np.ndarray]] = {}
+        self.last_queued_symbol: Optional[str] = None
+
+    def take_crops(self, *, reset=False) -> dict[str, tuple[float, np.ndarray]]:
+        with self.lock:
+            pending, self.pending = self.pending, {}
+            if reset:
+                self.last_queued_symbol = None
+            return pending
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -3827,6 +3866,7 @@ class WallSymbolCamera:
                 "symbol": detection.symbol if detection else None,
                 "score": round(detection.score, 3) if detection else None,
                 "bbox": detection.bbox if detection else None,
+                "angle_deg": detection.angle_deg if detection else None,
             }
 
     def _capture(self) -> None:
@@ -3855,11 +3895,22 @@ class WallSymbolCamera:
                         self.message = "認識中"
                         if symbol is not None and symbol == previous:
                             self.detection, self.last_seen = detection, now
+                            pending = self.pending.get(symbol)
+                            if symbol != self.last_queued_symbol or (pending and detection.score > pending[0]):
+                                x, y, width, height = detection.bbox
+                                margin = max(4, round(min(width, height) * 0.08))
+                                crop = frame[max(0, y - margin):y + height + margin,
+                                             max(0, x - margin):x + width + margin].copy()
+                                self.pending[symbol] = (detection.score, crop)
+                            self.last_queued_symbol = symbol
+                        elif now - self.last_seen > 0.8:
+                            self.last_queued_symbol = None
                     previous = symbol
             except (OSError, RuntimeError, TypeError, ValueError, cv2.error) as exc:
                 with self.lock:
                     self.message = "映像待ち"
                     self.detection = None
+                    self.last_queued_symbol = None
                 print(f"[WALL SYMBOL] {self.source}: {exc}", flush=True)
             finally:
                 if cap is not None:
@@ -3867,11 +3918,55 @@ class WallSymbolCamera:
             self.stopping.wait(2.0)
 
 
+WALL_SYMBOL_DISPLAY_SECONDS = 5.0
+
+
+class WallSymbolDisplay:
+    """到着済みの画像をLCDスレッドへ渡し、青表示中は表示時間を止める。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.queue: deque[np.ndarray] = deque()
+        self.deadline: Optional[float] = None
+        self.paused_at: Optional[float] = None
+
+    def enqueue(self, image: np.ndarray) -> None:
+        with self.lock:
+            self.queue.append(image)
+
+    def has_pending(self) -> bool:
+        with self.lock:
+            return bool(self.queue)
+
+    def frame(self, now: float, *, paused: bool = False) -> Optional[np.ndarray]:
+        with self.lock:
+            if not self.queue:
+                return None
+            if paused:
+                if self.deadline is not None and self.paused_at is None:
+                    self.paused_at = now
+                return None
+            if self.paused_at is not None:
+                self.deadline += now - self.paused_at
+                self.paused_at = None
+            if self.deadline is not None and now >= self.deadline:
+                self.queue.popleft()
+                self.deadline = None
+            return self.queue[0] if self.queue else None
+
+    def mark_visible(self, image: np.ndarray, now: float) -> float:
+        with self.lock:
+            if self.deadline is None and self.queue and self.queue[0] is image:
+                self.deadline = now + WALL_SYMBOL_DISPLAY_SECONDS
+            return self.deadline if self.deadline is not None else now
+
+
 class SharedView:
     def __init__(self, image_output_enabled: bool = True,
                  battery_capacity_ah: float = DEFAULT_MOTOR_BATTERY_AH):
         self.lock = threading.Lock()
         self.image_output_enabled = image_output_enabled
+        self.wall_symbol_display = WallSymbolDisplay()
         self.frame: Optional[bytes] = None
         if image_output_enabled:
             placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -4216,6 +4311,22 @@ def _lcd_fit(canvas: np.ndarray, source: Optional[np.ndarray],
     canvas[top:top + h, left:left + w] = resized
 
 
+def enqueue_wall_symbol_crops(view: SharedView, cameras: dict[str, WallSymbolCamera]) -> list[str]:
+    crops = [(side, symbol, crop) for side, camera in cameras.items()
+             for symbol, (_, crop) in camera.take_crops().items()]
+    if not crops:
+        return []
+    canvas = np.full((LCD_SIZE, LCD_SIZE, 3), 245, dtype=np.uint8)
+    columns = min(3, len(crops))
+    rows = math.ceil(len(crops) / columns)
+    width, height = LCD_SIZE // columns, LCD_SIZE // rows
+    for index, (_, _, crop) in enumerate(crops):
+        x, y = index % columns * width, index // columns * height
+        _lcd_fit(canvas, crop, x + 4, y + 4, width - 8, height - 8)
+    view.wall_symbol_display.enqueue(canvas)
+    return [f"{side}:{symbol}" for side, symbol, _ in crops]
+
+
 def render_lcd_tile_map(snapshot: dict, size: int = LCD_SIZE) -> np.ndarray:
     """Web /map.json の状態をLCD向けに同じ方位・色で描画する。"""
     img = np.full((size, size, 3), (43, 37, 32), dtype=np.uint8)
@@ -4358,19 +4469,22 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
     while not stopping.is_set():
         began = time.monotonic()
         target_mode = mode
+        next_refresh = began + 1 / fps
         if mode == "cycle":
             target_mode = ("lidar", "map", "turn")[
                 int((began - started) / cycle_seconds) % 3
             ]
         try:
-            # Webの /stream と /map.json で使っているデータを同一ソースから合成
+            # 青の点滅を優先し、その間は壁文字の5秒に算入しない。
+            blue_active = BLUE_DISPLAY_ACTIVE.is_set()
+            wall_image = view.wall_symbol_display.frame(began, paused=blue_active)
             image_key = ((id(tile_map), tile_map.revision)
                          if target_mode == "map" and not GOAL_DISPLAY_ACTIVE.is_set()
-                         and not BLUE_DISPLAY_ACTIVE.is_set() else None)
+                         and not blue_active and wall_image is None else None)
             if image_key is not None and image_key == map_image_key:
                 payload = map_png
             else:
-                lcd = render_lcd_content(view, target_mode, began - started)
+                lcd = wall_image if wall_image is not None else render_lcd_content(view, target_mode, began - started)
                 ok, encoded = cv2.imencode(".png", lcd)
                 if not ok:
                     raise RuntimeError("LCDプレビューPNGのエンコードに失敗しました")
@@ -4378,10 +4492,15 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
                 if image_key is not None:
                     map_image_key, map_png = image_key, payload
             # 静止画でも更新時刻を進め、LCD側の有効期限切れを防ぐ。
+            if wall_image is not None and BLUE_DISPLAY_ACTIVE.is_set():
+                continue
             if payload != last_payload or began - last_saved >= 1.0:
                 save_display_mirror(payload)
                 last_payload = payload
                 last_saved = began
+            if wall_image is not None:
+                wall_end = view.wall_symbol_display.mark_visible(wall_image, time.monotonic())
+                next_refresh = min(next_refresh, wall_end)
             if unavailable:
                 print(f"[LCD] PNG保存を再開しました: {LCD_MIRROR_PATH}")
             unavailable = False
@@ -4392,7 +4511,7 @@ def lcd_mirror_loop(view: SharedView, stopping: threading.Event,
             last_payload = None
             stopping.wait(3.0)
             continue
-        stopping.wait(max(0.0, 1 / fps - (time.monotonic() - began)))
+        stopping.wait(max(0.0, next_refresh - time.monotonic()))
 
 
 def start_web(view: SharedView, port: int, color_camera: Optional[ColorCamera] = None,
@@ -4501,7 +4620,8 @@ async function updateWallLetters(){
   if(!response.ok)throw new Error(response.status);
   const state=await response.json();
   const labels={left:'左',right:'右'};
-  const text=Object.entries(state).map(([side,cam])=>labels[side]+' '+(cam.symbol||cam.state));
+  const letters={'Ω':'Ω（オメガ）','Φ':'Φ（ファイ）','Ψ':'Ψ（プサイ）'};
+  const text=Object.entries(state).map(([side,cam])=>labels[side]+' '+(letters[cam.symbol]||cam.state));
   const value=text.length?'壁文字  '+text.join(' / '):'壁文字カメラは無効';
   if(label.textContent!==value)label.textContent=value;
  }catch(error){
@@ -7912,11 +8032,21 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
             view.set_next_action("スタート待機（赤ボタンで開始）")
         if view.image_output_enabled and not stopping.is_set():
             render(lidar, view, 0.0, "STANDBY: RED BUTTON")
+        def show_wall_symbols_at_center():
+            if args.lcd_mode == "off" or stopping.is_set() or not letter_cameras:
+                return
+            symbols = enqueue_wall_symbol_crops(view, letter_cameras)
+            if symbols:
+                record_navigation("WALL_SYMBOL_LCD_QUEUED", symbols=symbols,
+                                  display_seconds=WALL_SYMBOL_DISPLAY_SECONDS)
+
         while True:
             if not buttons.wait_for_start(stopping, allow_enter=not restart_standby):
                 return
             if stopping.is_set() or buttons.exit_requested.is_set():
                 return
+            for camera in (letter_cameras or {}).values():
+                camera.take_crops(reset=True)
             if not restart_standby:
                 break
             yaw, retry_scan = measure_retry_pose(lidar, view, stopping, motors)
@@ -7943,6 +8073,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                             placed_angle_deg=yaw, verified_angle_deg=aligned_yaw)
                     record_navigation("RETRY_HEADING_VERIFIED", placed_angle_deg=yaw,
                                       verified_angle_deg=aligned_yaw)
+                    show_wall_symbols_at_center()
                     break
             if stopping.is_set():
                 return
@@ -8135,7 +8266,10 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         motors.close()
                         buttons.detach_motors()
                         tile_map.suspend_updates()
-                        publish_goal_lcd()
+                        if view.wall_symbol_display.has_pending():
+                            GOAL_DISPLAY_ACTIVE.set()
+                        else:
+                            publish_goal_lcd()
                         command = "GOAL / STANDBY"
                         view.set_next_action("ゴール到達・停止待機")
                         while not stopping.is_set() and not buttons.exit_requested.is_set():
@@ -8286,6 +8420,9 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                 pre_move_adjusted_y: Optional[float] = None
                 pre_move_phase = "旋回後" if desired != previous_heading else "直進前"
                 pre_move_y, pre_move_center_info = estimate_post_turn_longitudinal_center(fresh)
+                if (desired != previous_heading and pre_move_y is not None
+                        and abs(pre_move_y) <= TILE_CENTER_FINE_TOLERANCE_MM):
+                    show_wall_symbols_at_center()
                 adopt_lidar_center_estimate(tile_map, {"x_mm": None, "y_mm": 0.0}, reset_lateral=True)
                 target_mm = distance_to_next_center(tile_map, current_target)
                 if target_mm < RUN_DISTANCE_MM:
@@ -8438,6 +8575,7 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                     if not stopping.is_set():
                         hold_for_manual_retry("黒タイルからの後退または補正が完了しませんでした")
                     return False
+                show_wall_symbols_at_center()
                 travelled = 0.0
                 current_target = None
                 last_route = None
@@ -8764,6 +8902,8 @@ def _run_unlocked(args: argparse.Namespace, buttons: EmergencyRestartButtons,
                         record_navigation("BLUE_HOLD_NOT_STARTED", target_entered=target_entered,
                                           arrived_tile=mapped_tile, colors=colors,
                                           reason=blue_tracker.last_stop_reason)
+                if centered:
+                    show_wall_symbols_at_center()
                 center_processing_done = time.monotonic()
                 # タイル境界を越えただけで中心到達とみなさない。バンプ空転で
                 # LiDAR実移動が不足したときは、同じ目標中心まで低速で補完する。

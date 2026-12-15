@@ -49,7 +49,7 @@ h2{font-size:18px;margin:0}.status{font-size:13px;color:#bdc9d6;text-align:right
 button:disabled{opacity:.45;cursor:default}
 .save-status,.symbol{font-size:13px;color:#bdc9d6}
 .symbol{margin:0;padding:10px 16px 0}
-.symbol strong{font-size:16px;color:#80ddbb}
+.symbol strong{font-family:"DejaVu Sans","Noto Sans",sans-serif;font-size:16px;color:#80ddbb}
 .preview{display:grid;place-items:center;aspect-ratio:4/3;background:#090c11}
 .preview>*{grid-area:1/1}.preview img{display:block;width:100%;height:100%;object-fit:contain}
 .preview img[hidden],.preview span[hidden]{display:none}.preview span{color:#a9b7c6}
@@ -76,6 +76,7 @@ button:disabled{opacity:.45;cursor:default}
 <script>
 const toggle = document.getElementById('toggle');
 const cards = [...document.querySelectorAll('[data-camera]')];
+const letterNames = {'Ω': 'Ω（オメガ）', 'Φ': 'Φ（ファイ）', 'Ψ': 'Ψ（プサイ）'};
 let playing = true;
 let generation = 0;
 function connect(card) {
@@ -159,7 +160,7 @@ async function refreshStatus() {
           status.dataset.live = String(state.live);
           const symbol = card.querySelector('.symbol strong');
           if (symbol) {
-            const next = state.live && state.symbol ? state.symbol : '—';
+            const next = state.live && state.symbol ? letterNames[state.symbol] : '—';
             if (symbol.textContent !== next) symbol.textContent = next;
           }
           const save = card.querySelector('.save');
@@ -218,27 +219,53 @@ WALL_SYMBOL_MASKS = {
 }
 
 
+# Ψの左右端が透視変形した例（221735）。
+WALL_SYMBOL_PSI_PERSPECTIVE = (
+    "000000000003000003e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0003ffc0007e0007f"
+    "fc0007e0007ffc0007e0007ffc0007e0007ffc0007e0007efe0007e0007efc0007e0007efc0007e0007efe0007e0007e"
+    "fe0007e0007efe0007e0007efe0007e0007e7e0007e000fe7e0007e000fc7e0007e000fc7e0007e000fc7e0007e001fc"
+    "3f0007c001f83f0007c003f83f800fc003f01f800fc007f01fe00fc01fe00ff00fc03fc007fc0fe1ff8007ffffffff00"
+    "03fffffffe0000fffffff800003fffffe0000007fffe000000000fc0000000000fc0000000000fc0000000000fc00000"
+    "00000f80000000000f80000000000f80000000001f80000000001f80000000001f80000000001f80000000001f800000"
+)
+
+
 @dataclass(frozen=True)
 class WallSymbolDetection:
     symbol: str
     score: float
     bbox: tuple[int, int, int, int]
+    angle_deg: int
 
 
 @lru_cache(maxsize=1)
-def wall_symbol_templates() -> dict[str, np.ndarray]:
+def wall_symbol_templates():
+    """写真の縦横比を戻してから全周の回転テンプレートを作る。"""
     templates = {}
+    aspect_ratios = {"Ψ": 1.38, "Φ": 1.23, "Ω": 1.18}
+    angles = np.arange(-180, 180, 5)
     for symbol, encoded in WALL_SYMBOL_MASKS.items():
-        bits = np.unpackbits(np.frombuffer(bytes.fromhex(encoded), dtype=np.uint8))
-        patch = np.pad(bits.reshape((48, 48)), 8)
+        examples = [(encoded, aspect_ratios[symbol])]
+        if symbol == "Ψ":
+            examples.append((WALL_SYMBOL_PSI_PERSPECTIVE, 1.33))
         variants = []
-        for angle in (-10, -5, 0, 5, 10):
-            rotation = cv2.getRotationMatrix2D((31.5, 31.5), angle, 1.0)
-            tilted = cv2.warpAffine(patch, rotation, (64, 64), flags=cv2.INTER_NEAREST)
-            x, y, w, h = cv2.boundingRect(tilted)
-            variants.append(cv2.resize(tilted[y:y+h, x:x+w], (48, 48),
-                                       interpolation=cv2.INTER_NEAREST).astype(bool))
-        templates[symbol] = np.stack(variants)
+        ratios = []
+        for encoded_example, aspect_ratio in examples:
+            bits = np.unpackbits(np.frombuffer(bytes.fromhex(encoded_example), dtype=np.uint8))
+            width = round(48 * aspect_ratio)
+            silhouette = cv2.resize(bits.reshape(48, 48), (width, 48), interpolation=cv2.INTER_NEAREST)
+            patch = np.zeros((100, 100), dtype=np.uint8)
+            left = (100 - width) // 2
+            patch[26:74, left:left + width] = silhouette
+            for angle in angles:
+                rotation = cv2.getRotationMatrix2D((49.5, 49.5), int(angle), 1.0)
+                tilted = cv2.warpAffine(patch, rotation, (100, 100), flags=cv2.INTER_NEAREST)
+                x, y, w, h = cv2.boundingRect(tilted)
+                ratios.append(w / h)
+                variants.append(cv2.resize(tilted[y:y+h, x:x+w], (48, 48),
+                                           interpolation=cv2.INTER_NEAREST).astype(bool))
+        masks = np.stack(variants)
+        templates[symbol] = (np.tile(angles, len(examples)), np.log(ratios), masks, np.count_nonzero(masks, axis=(1, 2)))
     return templates
 
 
@@ -254,7 +281,7 @@ def wall_symbol_candidates(image):
             x, y, width, height, area = map(int, stats[idx])
             if (x < 1 or y < 1 or x + width >= w or y + height >= h
                     or min(width, height) < max(15, min(h, w) // 16)
-                    or not 0.65 <= width / height <= 1.75
+                    or not 0.54 <= width / height <= 1.85
                     or not 0.15 <= area / (width * height) <= 0.66):
                 continue
             comp = labels[y:y+height, x:x+width] == idx
@@ -275,14 +302,18 @@ def detect_wall_symbol(frame: Optional[np.ndarray]) -> Optional[WallSymbolDetect
     best = None
     for bbox, patch in wall_symbol_candidates(frame):
         matches = []
-        for symbol, variants in templates.items():
+        aspect = np.log(bbox[2] / bbox[3])
+        patch_area = np.count_nonzero(patch)
+        for symbol, (angles, ratios, variants, areas) in templates.items():
             overlap = np.count_nonzero(variants & patch, axis=(1, 2))
-            union = np.count_nonzero(variants | patch, axis=(1, 2))
-            matches.append((float(np.max(overlap / union)), symbol))
+            iou = overlap / (areas + patch_area - overlap)
+            scores = iou - 0.25 * np.abs(aspect - ratios)
+            index = int(np.argmax(scores))
+            matches.append((float(scores[index]), symbol, int(angles[index])))
         matches.sort(reverse=True)
-        (score, symbol), (runner_up, _) = matches[:2]
-        if score >= 0.65 and score - runner_up >= 0.16 and (best is None or score > best.score):
-            best = WallSymbolDetection(symbol, score, bbox)
+        (score, symbol, angle), (runner_up, _, _) = matches[:2]
+        if score >= 0.64 and score - runner_up >= 0.11 and (best is None or score > best.score):
+            best = WallSymbolDetection(symbol, score, bbox, angle)
     return best
 
 

@@ -107,7 +107,7 @@ RENDER_INTERVAL_SECONDS = 1 / WEB_FPS
 CONTROL_INTERVAL_SECONDS = 0.05
 CONTROL_INTERVAL_APPROACH_SECONDS = 0.02  # 目標タイル中央の手前180mmは20ms周期で高精度監視
 SEGMENT_PAUSE_SECONDS = 0.5
-PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4-UNLIMITED-CENTERING + WALL-SYMBOLS-LCD"
+PROGRAM_VERSION = "MS200 MAP-PRESERVE v2 + 2026-12-13.4-UNLIMITED-CENTERING + WALL-SYMBOLS-LCD + COLOR-CIRCLE"
 DATA_ROOT = Path(os.environ.get("ROBOCUP_DATA_ROOT", str(PROJECT_ROOT))).expanduser()
 
 
@@ -3837,6 +3837,81 @@ def detect_wall_symbol(frame: Optional[np.ndarray]) -> Optional[WallSymbolDetect
 
 
 
+COLOR_CIRCLE_POINTS = {"black": -2, "red": -1, "yellow": 0, "green": 1, "blue": 2}
+COLOR_CIRCLE_HSV = {
+    "red": (((0, 110, 80), (20, 255, 255)), ((160, 110, 80), (179, 255, 255))),
+    "yellow": (((25, 110, 150), (40, 255, 255)),),
+    "green": (((40, 110, 150), (85, 255, 255)),),
+    "blue": (((100, 110, 170), (160, 255, 255)),),
+}
+
+
+@dataclass(frozen=True)
+class ColorCircleDetection:
+    colors: tuple[str, ...]
+    total_score: int
+    bbox: tuple[int, int, int, int]
+
+    def snapshot(self) -> dict:
+        return {"colors": self.colors, "total_score": self.total_score, "bbox": self.bbox}
+
+
+def detect_color_circle(frame: np.ndarray) -> Optional[ColorCircleDetection]:
+    """白地にある5層の同心円を、中心から外へ採点する。"""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    foreground = cv2.bitwise_or(cv2.inRange(hsv, (0, 50, 0), (179, 255, 255)),
+                                cv2.inRange(hsv, (0, 0, 0), (179, 255, 140)))
+    foreground = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    frame_h, frame_w = hsv.shape[:2]
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:4]:
+        area = cv2.contourArea(contour)
+        if not frame_h * frame_w * 0.0065 < area < frame_h * frame_w * 0.20 or len(contour) < 5:
+            continue
+        x, y, width, height = cv2.boundingRect(contour)
+        if min(x, y, frame_w - x - width, frame_h - y - height) < 3:
+            continue
+        (cx, cy), (w, h), angle = cv2.fitEllipse(contour)
+        if min(w, h) < 22 or max(w, h) > 2.0 * min(w, h):
+            continue
+        if not 0.85 <= area / (np.pi * w * h / 4) <= 1.12:
+            continue
+        border = max(3, round(max(w, h) * 0.10))
+        left, top = max(0, x - border), max(0, y - border)
+        right, bottom = min(frame_w, x + width + border), min(frame_h, y + height + border)
+        roi = hsv[top:bottom, left:right]
+        dy, dx = np.ogrid[top:bottom, left:right]
+        dy, dx = dy.astype(np.float32) - cy, dx.astype(np.float32) - cx
+        cosine, sine = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+        radius = np.hypot((dx * cosine + dy * sine) / (w / 2),
+                          (-dx * sine + dy * cosine) / (h / 2))
+        outside = roi[(radius >= 1.04) & (radius <= 1.14)]
+        if len(outside) == 0 or np.mean((outside[:, 1] < 65) & (outside[:, 2] > 145)) < 0.6:
+            continue
+        color_ids = np.full(radius.shape, -1, dtype=np.int8)
+        color_ids[roi[:, :, 2] <= 140] = 0
+        for index, ranges in enumerate(COLOR_CIRCLE_HSV.values(), start=1):
+            for lower, upper in ranges:
+                color_ids[cv2.inRange(roi, lower, upper) != 0] = index
+        colors = []
+        names = tuple(COLOR_CIRCLE_POINTS)
+        for index in range(5):
+            inner = 0.2 * index + 0.05 if index > 0 else 0.0
+            ring = color_ids[(radius >= inner) & (radius < 0.2 * (index + 1) - 0.02)]
+            if ring.size < 7:
+                break
+            counts = np.bincount(ring + 1, minlength=6)[1:]
+            winner = int(np.argmax(counts))
+            second = np.partition(counts, -2)[-2]
+            if counts[winner] < ring.size * 0.60 or counts[winner] - second < ring.size * 0.20:
+                break
+            colors.append(names[winner])
+        if len(colors) == 5 and len(set(colors)) >= 2:
+            return ColorCircleDetection(tuple(colors), sum(COLOR_CIRCLE_POINTS[c] for c in colors),
+                                        (x, y, width, height))
+    return None
+
+
 class WallSymbolCamera:
     """側面カメラの文字認識を走行制御から独立したスレッドで行う。"""
 
@@ -3850,12 +3925,21 @@ class WallSymbolCamera:
         self.detection: Optional[WallSymbolDetection] = None
         self.pending: dict[str, tuple[float, np.ndarray]] = {}
         self.last_queued_symbol: Optional[str] = None
+        self.circle: Optional[ColorCircleDetection] = None
+        self.circle_seen = 0.0
+        self.last_queued_circle: Optional[tuple[str, ...]] = None
+        self.pending_circle: Optional[tuple[int, np.ndarray]] = None
 
     def take_crops(self, *, reset=False) -> dict[str, tuple[float, np.ndarray]]:
         with self.lock:
             pending, self.pending = self.pending, {}
+            if self.pending_circle:
+                points, crop = self.pending_circle
+                pending[f"circle:{points}"] = (1.0, crop)
+                self.pending_circle = None
             if reset:
                 self.last_queued_symbol = None
+                self.last_queued_circle = None
             return pending
 
     def snapshot(self) -> dict:
@@ -3867,6 +3951,7 @@ class WallSymbolCamera:
                 "score": round(detection.score, 3) if detection else None,
                 "bbox": detection.bbox if detection else None,
                 "angle_deg": detection.angle_deg if detection else None,
+                "circle": self.circle.snapshot() if self.circle and time.monotonic() - self.circle_seen <= 0.8 else None,
             }
 
     def _capture(self) -> None:
@@ -3880,6 +3965,7 @@ class WallSymbolCamera:
                 if cap is None:
                     raise OSError("camera is busy or unavailable")
                 previous = None
+                previous_circle = None
                 next_detection = 0.0
                 while not self.stopping.is_set():
                     ok, frame = cap.read()
@@ -3890,32 +3976,53 @@ class WallSymbolCamera:
                         continue
                     next_detection = now + 0.10
                     detection = detect_wall_symbol(frame)
+                    circle = detect_color_circle(frame)
                     symbol = detection.symbol if detection else None
+                    circle_colors = circle.colors if circle else None
                     with self.lock:
                         self.message = "認識中"
+                        if circle and circle_colors == previous_circle:
+                            self.circle, self.circle_seen = circle, now
+                            if circle_colors != self.last_queued_circle:
+                                crop = self.crop_detection(frame, circle.bbox)
+                                crop = cv2.copyMakeBorder(crop, 21, 0, 0, 0, cv2.BORDER_CONSTANT,
+                                                          value=(245, 245, 245))
+                                cv2.putText(crop, f"{circle.total_score} pts", (4, 16),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 15, 15), 1, cv2.LINE_AA)
+                                self.pending_circle = (circle.total_score, crop)
+                            self.last_queued_circle = circle_colors
+                        elif now - self.circle_seen > 0.8:
+                            self.last_queued_circle = None
                         if symbol is not None and symbol == previous:
                             self.detection, self.last_seen = detection, now
                             pending = self.pending.get(symbol)
                             if symbol != self.last_queued_symbol or (pending and detection.score > pending[0]):
-                                x, y, width, height = detection.bbox
-                                margin = max(4, round(min(width, height) * 0.08))
-                                crop = frame[max(0, y - margin):y + height + margin,
-                                             max(0, x - margin):x + width + margin].copy()
-                                self.pending[symbol] = (detection.score, crop)
+                                self.pending[symbol] = (detection.score, self.crop_detection(frame, detection.bbox))
                             self.last_queued_symbol = symbol
                         elif now - self.last_seen > 0.8:
                             self.last_queued_symbol = None
                     previous = symbol
+                    previous_circle = circle_colors
             except (OSError, RuntimeError, TypeError, ValueError, cv2.error) as exc:
                 with self.lock:
                     self.message = "映像待ち"
                     self.detection = None
+                    self.circle = None
                     self.last_queued_symbol = None
+                    self.last_queued_circle = None
                 print(f"[WALL SYMBOL] {self.source}: {exc}", flush=True)
             finally:
                 if cap is not None:
                     cap.release()
             self.stopping.wait(2.0)
+
+
+    @staticmethod
+    def crop_detection(frame, bbox):
+        x, y, width, height = bbox
+        margin = max(4, round(min(width, height) * 0.08))
+        return frame[max(0, y - margin):y + height + margin,
+                     max(0, x - margin):x + width + margin].copy()
 
 
 WALL_SYMBOL_DISPLAY_SECONDS = 5.0
@@ -4621,8 +4728,14 @@ async function updateWallLetters(){
   const state=await response.json();
   const labels={left:'左',right:'右'};
   const letters={'Ω':'Ω（オメガ）','Φ':'Φ（ファイ）','Ψ':'Ψ（プサイ）'};
-  const text=Object.entries(state).map(([side,cam])=>labels[side]+' '+(letters[cam.symbol]||cam.state));
-  const value=text.length?'壁文字  '+text.join(' / '):'壁文字カメラは無効';
+  const colors={black:'黒',red:'赤',yellow:'黄',green:'緑',blue:'青'};
+  const text=Object.entries(state).map(([side,cam])=>{
+   const found=[];
+   if(cam.symbol)found.push(letters[cam.symbol]);
+   if(cam.circle)found.push('色円 '+cam.circle.colors.map(color=>colors[color]).join(' → ')+'（'+cam.circle.total_score+'点）');
+   return labels[side]+' '+(found.join('・')||cam.state);
+  });
+  const value=text.length?'壁マーカー  '+text.join(' / '):'壁文字カメラは無効';
   if(label.textContent!==value)label.textContent=value;
  }catch(error){
   label.textContent='壁文字の接続を確認中';

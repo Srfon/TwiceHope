@@ -63,6 +63,7 @@ button:disabled{opacity:.45;cursor:default}
 <article data-camera="left"><header><h2>左側</h2><span class="status"></span></header>
 <div class="preview"><img alt="左側カメラのライブ映像" hidden><span>接続中</span></div>
 <p class="symbol">壁文字 <strong aria-live="polite">—</strong></p>
+<p class="symbol">色円 <strong class="circle-result" aria-live="polite">—</strong></p>
 <div class="actions"><button class="save" type="button" aria-label="左側カメラの画像を保存" disabled>画像を保存</button><span class="save-status" role="status"></span></div></article>
 <article data-camera="floor"><header><h2>下部</h2><span class="status"></span></header>
 <div class="preview"><img alt="下部カメラのライブ映像" hidden><span>接続中</span></div>
@@ -70,6 +71,7 @@ button:disabled{opacity:.45;cursor:default}
 <article data-camera="right"><header><h2>右側</h2><span class="status"></span></header>
 <div class="preview"><img alt="右側カメラのライブ映像" hidden><span>接続中</span></div>
 <p class="symbol">壁文字 <strong aria-live="polite">—</strong></p>
+<p class="symbol">色円 <strong class="circle-result" aria-live="polite">—</strong></p>
 <div class="actions"><button class="save" type="button" aria-label="右側カメラの画像を保存" disabled>画像を保存</button><span class="save-status" role="status"></span></div></article>
 </section>
 </main>
@@ -77,6 +79,12 @@ button:disabled{opacity:.45;cursor:default}
 const toggle = document.getElementById('toggle');
 const cards = [...document.querySelectorAll('[data-camera]')];
 const letterNames = {'Ω': 'Ω（オメガ）', 'Φ': 'Φ（ファイ）', 'Ψ': 'Ψ（プサイ）'};
+const circleColors = {black:'黒',red:'赤',yellow:'黄',green:'緑',blue:'青'};
+function showCircle(card, circle) {
+  const label = card.querySelector('.circle-result');
+  const text = circle ? circle.colors.map(color => circleColors[color]).join(' → ') + '（' + circle.total_score + '点）' : '—';
+  if (label && label.textContent !== text) label.textContent = text;
+}
 let playing = true;
 let generation = 0;
 function connect(card) {
@@ -109,8 +117,9 @@ function setPlaying(value) {
       const status = card.querySelector('.status');
       status.textContent = '';
       status.dataset.live = 'false';
-      const symbol = card.querySelector('.symbol strong');
+      const symbol = card.querySelector('.symbol strong:not(.circle-result)');
       if (symbol) symbol.textContent = '—';
+      showCircle(card, null);
     }
     card.querySelector('.save').disabled = true;
   }
@@ -158,11 +167,12 @@ async function refreshStatus() {
           const status = card.querySelector('.status');
           status.textContent = state.live ? 'ライブ' : state.status;
           status.dataset.live = String(state.live);
-          const symbol = card.querySelector('.symbol strong');
+          const symbol = card.querySelector('.symbol strong:not(.circle-result)');
           if (symbol) {
             const next = state.live && state.symbol ? letterNames[state.symbol] : '—';
             if (symbol.textContent !== next) symbol.textContent = next;
           }
+          showCircle(card, state.live ? state.circle : null);
           const save = card.querySelector('.save');
           save.disabled = !state.live || save.dataset.saving === 'true';
         }
@@ -172,8 +182,9 @@ async function refreshStatus() {
         for (const card of cards) {
           const status = card.querySelector('.status');
           status.textContent = '接続を確認中';
-          const symbol = card.querySelector('.symbol strong');
+          const symbol = card.querySelector('.symbol strong:not(.circle-result)');
           if (symbol) symbol.textContent = '—';
+          showCircle(card, null);
           status.dataset.live = 'false';
           card.querySelector('.save').disabled = true;
         }
@@ -317,6 +328,81 @@ def detect_wall_symbol(frame: Optional[np.ndarray]) -> Optional[WallSymbolDetect
     return best
 
 
+COLOR_CIRCLE_POINTS = {"black": -2, "red": -1, "yellow": 0, "green": 1, "blue": 2}
+COLOR_CIRCLE_HSV = {
+    "red": (((0, 110, 80), (20, 255, 255)), ((160, 110, 80), (179, 255, 255))),
+    "yellow": (((25, 110, 150), (40, 255, 255)),),
+    "green": (((40, 110, 150), (85, 255, 255)),),
+    "blue": (((100, 110, 170), (160, 255, 255)),),
+}
+
+
+@dataclass(frozen=True)
+class ColorCircleDetection:
+    colors: tuple[str, ...]
+    total_score: int
+    bbox: tuple[int, int, int, int]
+
+    def snapshot(self) -> dict:
+        return {"colors": self.colors, "total_score": self.total_score, "bbox": self.bbox}
+
+
+def detect_color_circle(frame: np.ndarray) -> Optional[ColorCircleDetection]:
+    """白地にある5層の同心円を、中心から外へ採点する。"""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    foreground = cv2.bitwise_or(cv2.inRange(hsv, (0, 50, 0), (179, 255, 255)),
+                                cv2.inRange(hsv, (0, 0, 0), (179, 255, 140)))
+    foreground = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    frame_h, frame_w = hsv.shape[:2]
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:4]:
+        area = cv2.contourArea(contour)
+        if not frame_h * frame_w * 0.0065 < area < frame_h * frame_w * 0.20 or len(contour) < 5:
+            continue
+        x, y, width, height = cv2.boundingRect(contour)
+        if min(x, y, frame_w - x - width, frame_h - y - height) < 3:
+            continue
+        (cx, cy), (w, h), angle = cv2.fitEllipse(contour)
+        if min(w, h) < 22 or max(w, h) > 2.0 * min(w, h):
+            continue
+        if not 0.85 <= area / (np.pi * w * h / 4) <= 1.12:
+            continue
+        border = max(3, round(max(w, h) * 0.10))
+        left, top = max(0, x - border), max(0, y - border)
+        right, bottom = min(frame_w, x + width + border), min(frame_h, y + height + border)
+        roi = hsv[top:bottom, left:right]
+        dy, dx = np.ogrid[top:bottom, left:right]
+        dy, dx = dy.astype(np.float32) - cy, dx.astype(np.float32) - cx
+        cosine, sine = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+        radius = np.hypot((dx * cosine + dy * sine) / (w / 2),
+                          (-dx * sine + dy * cosine) / (h / 2))
+        outside = roi[(radius >= 1.04) & (radius <= 1.14)]
+        if len(outside) == 0 or np.mean((outside[:, 1] < 65) & (outside[:, 2] > 145)) < 0.6:
+            continue
+        color_ids = np.full(radius.shape, -1, dtype=np.int8)
+        color_ids[roi[:, :, 2] <= 140] = 0
+        for index, ranges in enumerate(COLOR_CIRCLE_HSV.values(), start=1):
+            for lower, upper in ranges:
+                color_ids[cv2.inRange(roi, lower, upper) != 0] = index
+        colors = []
+        names = tuple(COLOR_CIRCLE_POINTS)
+        for index in range(5):
+            inner = 0.2 * index + 0.05 if index > 0 else 0.0
+            ring = color_ids[(radius >= inner) & (radius < 0.2 * (index + 1) - 0.02)]
+            if ring.size < 7:
+                break
+            counts = np.bincount(ring + 1, minlength=6)[1:]
+            winner = int(np.argmax(counts))
+            second = np.partition(counts, -2)[-2]
+            if counts[winner] < ring.size * 0.60 or counts[winner] - second < ring.size * 0.20:
+                break
+            colors.append(names[winner])
+        if len(colors) == 5 and len(set(colors)) >= 2:
+            return ColorCircleDetection(tuple(colors), sum(COLOR_CIRCLE_POINTS[c] for c in colors),
+                                        (x, y, width, height))
+    return None
+
+
 def placeholder_frame(message):
     frame = np.full((240, 320, 3), (19, 15, 10), dtype=np.uint8)
     cv2.putText(frame, message, (26, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (190, 186, 170), 1,
@@ -332,6 +418,7 @@ class Camera:
         self.device = device
         self.recognize_symbols = recognize_symbols
         self.symbol = None
+        self.circle = None
         self.shutdown = shutdown
         self.changed = threading.Condition()
         self.viewers = 0
@@ -360,7 +447,8 @@ class Camera:
             live = self._has_fresh_frame()
             return {"live": live, "status": "映像待ち" if self.status == "ライブ" and not live else self.status,
                     "device": self.device, "sequence": self.sequence,
-                    "symbol": self.symbol if live and self.status == "ライブ" else None}
+                    "symbol": self.symbol if live and self.status == "ライブ" else None,
+                    "circle": self.circle.snapshot() if live and self.status == "ライブ" and self.circle else None}
 
     def download_frame(self):
         with self.changed:
@@ -378,6 +466,7 @@ class Camera:
         with self.changed:
             self.status = status
             self.symbol = None
+            self.circle = None
 
     def has_viewers(self):
         with self.changed:
@@ -389,6 +478,7 @@ class Camera:
                 if not self.viewers:
                     self.frame = None
                     self.symbol = None
+                    self.circle = None
                     self.last_frame_at = 0.0
                     self.status = "待機中"
                     self.changed.wait_for(lambda: self.viewers or self.shutdown.is_set())
@@ -421,6 +511,8 @@ class Camera:
         next_symbol_at = 0.0
         previous_symbol = None
         confirmed_symbol = None
+        previous_circle = None
+        confirmed_circle = None
         while self.has_viewers():
             ok, frame = capture.read()
             if not ok or frame is None:
@@ -438,14 +530,19 @@ class Camera:
                 try:
                     small_frame = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
                     detection = detect_wall_symbol(small_frame)
+                    circle = detect_color_circle(small_frame)
                 except cv2.error:
-                    detection = None
+                    detection = circle = None
+                circle_colors = circle.colors if circle else None
+                confirmed_circle = circle if circle_colors == previous_circle else None
+                previous_circle = circle_colors
                 symbol = detection.symbol if detection else None
                 confirmed_symbol = symbol if symbol == previous_symbol else None
                 previous_symbol = symbol
             with self.changed:
                 self.frame = jpeg.tobytes()
                 self.symbol = confirmed_symbol
+                self.circle = confirmed_circle
                 self.sequence += 1
                 self.status = "ライブ"
                 self.last_frame_at = now

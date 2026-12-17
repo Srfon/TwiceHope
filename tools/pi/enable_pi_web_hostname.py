@@ -20,9 +20,9 @@ from urllib.request import ProxyHandler, build_opener, urlopen
 SERVICE = "robocup-camera-viewer.service"
 VIEWER_URL = (
     "https://raw.githubusercontent.com/Srfon/TwiceHope/"
-    "5d6c825ddc59376e884f1d0c0fd9e0349bc530e9/tools/pi/camera_viewer.py"
+    "70374893a9f7e38c849d712b624250ac05d44a69/tools/pi/camera_viewer.py"
 )
-VIEWER_SHA256 = "4b09fd668165162a4ccda64c7d5706702dd78cb39844ebd19dc922df28c77331"
+VIEWER_SHA256 = "54b69d527f7660b8d929e0f91914215734737267a69d1da7dcfb6448f0f2a86a"
 BIND = re.compile(r"""\s+--bind(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)""")
 
 

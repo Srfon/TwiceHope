@@ -539,7 +539,7 @@ class CameraHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description="Show the robot's three USB cameras in a browser.")
-    parser.add_argument("--bind", default="127.0.0.1", help="Local address to listen on")
+    parser.add_argument("--bind", default="0.0.0.0", help="Local address to listen on (default: all IPv4 interfaces)")
     parser.add_argument("--port", type=int, default=8020)
     for name, device in CAMERAS:
         parser.add_argument(f"--{name}", default=device, help=f"Device path for the {name} camera")

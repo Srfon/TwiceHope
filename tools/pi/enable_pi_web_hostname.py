@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Enable hostname-based access to the Raspberry Pi camera Web service."""
 
+import argparse
+import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import time
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -45,7 +49,23 @@ def wait_for_status(port):
     raise RuntimeError("Camera service did not respond after restart.")
 
 
+def connect_tailscale():
+    if shutil.which("tailscale") is None:
+        with TemporaryDirectory(prefix="robocup-tailscale-") as directory:
+            installer = Path(directory) / "install.sh"
+            run("curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(installer))
+            run("sh", str(installer))
+    run("sudo", "tailscale", "up")
+    run("sudo", "tailscale", "set", "--hostname=robocup-pi")
+    state = json.loads(subprocess.check_output(("tailscale", "status", "--json"), text=True))
+    return state["Self"]["DNSName"].rstrip(".") or "robocup-pi"
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tailscale", action="store_true", help="Set up access across networks via Tailscale")
+    args = parser.parse_args()
+
     if os.geteuid() == 0:
         raise SystemExit("Run as the Pi user who runs the camera service, without sudo.")
     unit = subprocess.check_output(("systemctl", "--user", "cat", SERVICE), text=True)
@@ -58,7 +78,9 @@ def main():
         elif argument.startswith("--port="):
             port = int(argument.partition("=")[2])
 
-    if subprocess.run(("systemctl", "is-active", "--quiet", "avahi-daemon.service")).returncode:
+    if not args.tailscale and subprocess.run(
+        ("systemctl", "is-active", "--quiet", "avahi-daemon.service")
+    ).returncode:
         run("sudo", "systemctl", "enable", "--now", "avahi-daemon.service")
 
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -79,7 +101,7 @@ def main():
         run("systemctl", "--user", "restart", SERVICE)
         raise
 
-    host = socket.gethostname().removesuffix(".local") + ".local"
+    host = connect_tailscale() if args.tailscale else socket.gethostname().removesuffix(".local") + ".local"
     print(f"Camera Web  http://{host}:{port}/")
     print(f"Robot Web   http://{host}:8000/  (while robot_mapping5.py is running)")
 
